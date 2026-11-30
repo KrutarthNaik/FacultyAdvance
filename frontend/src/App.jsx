@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
-import { Activity as ActivityIcon, ArrowDownToLine, Bell, BookOpen, BriefcaseBusiness, ChartNoAxesCombined, CheckCircle2, ChevronRight, ClipboardList, FileText, GraduationCap, LayoutDashboard, LogOut, Menu, Plus, Search, ShieldCheck, UserRound, X } from 'lucide-react'
+import { Activity as ActivityIcon, ArrowDownToLine, Bell, BookOpen, BriefcaseBusiness, ChartNoAxesCombined, CheckCircle2, ChevronRight, ClipboardList, FileText, GraduationCap, LayoutDashboard, Lock, LogOut, Menu, Plus, Search, ShieldCheck, UserRound, X } from 'lucide-react'
 import api from './api'
 
 const categories = [
@@ -171,23 +171,120 @@ function CriteriaManagement(){
 
 function Activities({user}){
  const [items,setItems]=useState([]);const [show,setShow]=useState(false);const [busy,setBusy]=useState(false);const [error,setError]=useState('');const [success,setSuccess]=useState('');const [form,setForm]=useState({category:'PUBLICATION',title:'',description:'',activity_date:new Date().toISOString().slice(0,10),organizer:'',authors:'',journal_or_venue:'',doi:'',role_or_level:''});const [file,setFile]=useState(null)
- const load=()=>api.get('activities/').then(r=>setItems(r.data.results||r.data)).catch(()=>setError('Unable to load activities.'))
+ const [isLocked,setIsLocked]=useState(false)
+ const load=async()=>{
+  try{
+   const [actRes,subRes,perRes]=await Promise.all([
+    api.get('activities/'),
+    user.role==='FACULTY'?api.get('submissions/'):Promise.resolve({data:[]}),
+    user.role==='FACULTY'?api.get('periods/'):Promise.resolve({data:[]})
+   ])
+   const activities=actRes.data.results||actRes.data||[]
+   setItems(activities)
+   if(user.role==='FACULTY'){
+    const submissions=subRes.data.results||subRes.data||[]
+    const periods=perRes.data.results||perRes.data||[]
+    const activePeriod=periods.find(p=>p.is_active)
+    const lockedStatuses=['SUBMITTED','UNDER_REVIEW','APPROVED','REJECTED']
+    const activeSubmission=activePeriod?submissions.find(s=>s.period===activePeriod.id||s.period_name===activePeriod.name):null
+    const submissionLocked=activeSubmission&&lockedStatuses.includes(activeSubmission.status)
+    const itemsLocked=activities.some(a=>a.is_locked)
+    const locked=Boolean(submissionLocked||itemsLocked)
+    setIsLocked(locked)
+    if(locked)setShow(false)
+   }
+  }catch{
+   setError('Unable to load activities.')
+  }
+ }
  useEffect(()=>{load()},[])
  const change=e=>setForm({...form,[e.target.name]:e.target.value})
- const submit=async e=>{e.preventDefault();if(file&&file.size>evidenceUploadMaxMb*1024*1024){setError(`Evidence file must be ${evidenceUploadMaxMb} MB or smaller.`);return}setBusy(true);setError('');setSuccess('');try{const {data}=await api.post('activities/',form);if(file){const fd=new FormData();fd.append('file',file);await api.post(`activities/${data.id}/evidence/`,fd,{headers:{'Content-Type':'multipart/form-data'}})}setSuccess('Activity saved. It is now pending verification.');setForm({...form,title:'',description:'',doi:'',authors:'',journal_or_venue:''});setFile(null);setShow(false);load()}catch(e){setError(JSON.stringify(e.response?.data||'Could not save activity.'))}finally{setBusy(false)}}
+ const submit=async e=>{
+  e.preventDefault()
+  if(isLocked){
+   setError('Your appraisal has been submitted and is currently locked. Activities cannot be modified unless your HOD requests a revision.')
+   setShow(false)
+   return
+  }
+  if(file&&file.size>evidenceUploadMaxMb*1024*1024){setError(`Evidence file must be ${evidenceUploadMaxMb} MB or smaller.`);return}
+  setBusy(true);setError('');setSuccess('')
+  try{
+   const {data}=await api.post('activities/',form)
+   if(file){
+    const fd=new FormData()
+    fd.append('file',file)
+    await api.post(`activities/${data.id}/evidence/`,fd,{headers:{'Content-Type':'multipart/form-data'}})
+   }
+   setSuccess('Activity saved. It is now pending verification.')
+   setForm({...form,title:'',description:'',doi:'',authors:'',journal_or_venue:''})
+   setFile(null)
+   setShow(false)
+   load()
+  }catch(e){
+   const detailMsg=e.response?.data?.detail
+   const isLockError=e.response?.status===409||(typeof detailMsg==='string'&&detailMsg.toLowerCase().includes('locked'))
+   if(isLockError){
+    setIsLocked(true)
+    setShow(false)
+    setError('Your appraisal has been submitted and is currently locked. Activities cannot be modified unless your HOD requests a revision.')
+   }else{
+    setError(apiErrorMessage(e,'Could not save activity.'))
+   }
+  }finally{
+   setBusy(false)
+  }
+ }
  const verify=async(id,verification_status)=>{try{await api.post(`activities/${id}/verify/`,{verification_status});load()}catch(e){setError('Could not update verification status.')}}
- return <><PageIntro title={user.role==='FACULTY'?'Academic activities':'Department activities'} description={user.role==='FACULTY'?'Maintain a complete record of your teaching, research and institutional contributions.':'Review academic activities submitted by faculty in your access scope.'} action={user.role==='FACULTY'?<button className="primary-btn" onClick={()=>setShow(!show)}><Plus size={17}/> Add activity</button>:null}/>{error&&<div className="alert error">{error}</div>}{success&&<div className="alert success">{success}</div>}{show&&<form className="panel activity-form" onSubmit={submit}><div className="panel-heading"><div><h3>Add an activity</h3><p>Enter the activity details and attach evidence, if available.</p></div><button className="icon-button" type="button" onClick={()=>setShow(false)}><X size={18}/></button></div><div className="form-grid"><label>Activity category<select name="category" value={form.category} onChange={change}>{categories.map(x=><option value={x[0]} key={x[0]}>{x[1]}</option>)}</select></label><label>Activity date<input type="date" name="activity_date" value={form.activity_date} onChange={change} required/></label></div><label>Title<input name="title" value={form.title} onChange={change} required placeholder="Enter activity or publication title"/></label><div className="form-grid"><label>Authors (optional)<input name="authors" value={form.authors} onChange={change}/></label><label>Journal / venue / organization<input name="journal_or_venue" value={form.journal_or_venue} onChange={change}/></label></div><div className="form-grid"><label>DOI (if applicable)<input name="doi" value={form.doi} onChange={change}/></label><label>Organizer / funding body<input name="organizer" value={form.organizer} onChange={change}/></label></div><label>Details<textarea name="description" value={form.description} onChange={change} rows="3"/></label><label>Supporting evidence (PDF/JPG/PNG, max {evidenceUploadMaxMb} MB)<input type="file" accept=".pdf,.jpg,.jpeg,.png" onChange={e=>setFile(e.target.files[0]||null)}/></label><div className="form-actions"><button className="secondary-btn" type="button" onClick={()=>setShow(false)}>Cancel</button><button className="primary-btn" disabled={busy}>{busy?'Saving…':'Save activity'}</button></div></form>}
+ return <><PageIntro title={user.role==='FACULTY'?'Academic activities':'Department activities'} description={user.role==='FACULTY'?'Maintain a complete record of your teaching, research and institutional contributions.':'Review academic activities submitted by faculty in your access scope.'} action={user.role==='FACULTY'?(isLocked?<button className="secondary-btn" disabled title="Appraisal is locked. Activities cannot be modified."><Lock size={16}/> Activities locked</button>:<button className="primary-btn" onClick={()=>setShow(!show)}><Plus size={17}/> Add activity</button>):null}/>{isLocked&&<div className="alert info" role="status"><Lock size={16}/><span>Your appraisal has been submitted and is currently locked. Activities cannot be modified unless your HOD requests a revision.</span></div>}{error&&<div className="alert error" role="alert">{error}</div>}{success&&<div className="alert success" role="status">{success}</div>}{show&&!isLocked&&<form className="panel activity-form" onSubmit={submit}><div className="panel-heading"><div><h3>Add an activity</h3><p>Enter the activity details and attach evidence, if available.</p></div><button className="icon-button" type="button" onClick={()=>setShow(false)}><X size={18}/></button></div><div className="form-grid"><label>Activity category<select name="category" value={form.category} onChange={change}>{categories.map(x=><option value={x[0]} key={x[0]}>{x[1]}</option>)}</select></label><label>Activity date<input type="date" name="activity_date" value={form.activity_date} onChange={change} required/></label></div><label>Title<input name="title" value={form.title} onChange={change} required placeholder="Enter activity or publication title"/></label><div className="form-grid"><label>Authors (optional)<input name="authors" value={form.authors} onChange={change}/></label><label>Journal / venue / organization<input name="journal_or_venue" value={form.journal_or_venue} onChange={change}/></label></div><div className="form-grid"><label>DOI (if applicable)<input name="doi" value={form.doi} onChange={change}/></label><label>Organizer / funding body<input name="organizer" value={form.organizer} onChange={change}/></label></div><label>Details<textarea name="description" value={form.description} onChange={change} rows="3"/></label><label>Supporting evidence (PDF/JPG/PNG, max {evidenceUploadMaxMb} MB)<input type="file" accept=".pdf,.jpg,.jpeg,.png" onChange={e=>setFile(e.target.files[0]||null)}/></label><div className="form-actions"><button className="secondary-btn" type="button" onClick={()=>setShow(false)}>Cancel</button><button className="primary-btn" disabled={busy}>{busy?'Saving…':'Save activity'}</button></div></form>}
  <div className="panel table-panel"><div className="table-toolbar"><div><h3>Activity history</h3><p>{items.length} record(s) found</p></div><span className="hint">Only verified activities contribute to the score.</span></div>{items.length===0?<EmptyState title="No activities yet" description="Add your first research, teaching or academic activity."/>:<div className="table-wrap"><table><thead><tr><th>Activity</th><th>Category</th><th>Date</th><th>Evidence</th><th>Status</th>{user.role!=='FACULTY'&&<th>Review</th>}</tr></thead><tbody>{items.map(a=><tr key={a.id}><td><b>{a.title}</b><small>{a.doi||a.journal_or_venue||a.faculty_name||''}</small></td><td>{a.category_label}</td><td>{fmtDate(a.activity_date)}</td><td>{a.evidence?.length ? <EvidenceDownload evidence={a.evidence[0]} /> : '—'}</td><td><StatusBadge status={a.verification_status}/></td>{user.role!=='FACULTY'&&<td><div className="inline-actions"><button className="tiny-btn green" onClick={()=>verify(a.id,'VERIFIED')}>Verify</button><button className="tiny-btn red" onClick={()=>verify(a.id,'REJECTED')}>Reject</button></div></td>}</tr>)}</tbody></table></div>}</div></>
 }
 
 function Research({user}){
  const [query,setQuery]=useState('');const [results,setResults]=useState([]);const [busy,setBusy]=useState(false);const [error,setError]=useState('');const [message,setMessage]=useState('');const [importing,setImporting]=useState('')
  const [orcidQuery,setOrcidQuery]=useState('');const [orcidResults,setOrcidResults]=useState([]);const [orcidProfile,setOrcidProfile]=useState(null);const [orcidBusy,setOrcidBusy]=useState(false);const [orcidError,setOrcidError]=useState('')
- const search=async e=>{e.preventDefault();setBusy(true);setError('');setMessage('');try{const {data}=await api.get('research/crossref/',{params:{q:query}});setResults(data.results||[]);if(!data.results?.length)setMessage('No matching records found. Try another title or author.')}catch(e){setError(e.response?.data?.detail||'Publication search failed.')}finally{setBusy(false)}}
- const importDoi=async doi=>{setImporting(doi);setError('');try{await api.post('research/crossref/import/',{doi});setMessage('Publication imported to your activities as pending verification.');setResults(results.filter(r=>r.doi!==doi))}catch(e){setError(e.response?.data?.detail||'Could not import publication.')}finally{setImporting('')}}
+ const [isLocked,setIsLocked]=useState(false)
+ const checkLock=async()=>{
+  if(user.role!=='FACULTY')return
+  try{
+   const [subRes,perRes]=await Promise.all([api.get('submissions/'),api.get('periods/')])
+   const submissions=subRes.data.results||subRes.data||[]
+   const periods=perRes.data.results||perRes.data||[]
+   const activePeriod=periods.find(p=>p.is_active)
+   const lockedStatuses=['SUBMITTED','UNDER_REVIEW','APPROVED','REJECTED']
+   const activeSubmission=activePeriod?submissions.find(s=>s.period===activePeriod.id||s.period_name===activePeriod.name):null
+   if(activeSubmission&&lockedStatuses.includes(activeSubmission.status)){
+    setIsLocked(true)
+   }
+  }catch{}
+ }
+ useEffect(()=>{checkLock()},[])
+ const search=async e=>{e.preventDefault();setBusy(true);setError('');setMessage('');try{const {data}=await api.get('research/crossref/',{params:{q:query}});setResults(data.results||[]);if(!data.results?.length)setMessage('No matching records found. Try another title or author.')}catch(e){setError(apiErrorMessage(e,'Publication search failed.'))}finally{setBusy(false)}}
+ const importDoi=async doi=>{
+  if(isLocked){
+   setError('Your appraisal has been submitted and is currently locked. Activities cannot be modified unless your HOD requests a revision.')
+   return
+  }
+  setImporting(doi);setError('');setMessage('')
+  try{
+   await api.post('research/crossref/import/',{doi})
+   setMessage('Publication imported to your activities as pending verification.')
+   setResults(results.filter(r=>r.doi!==doi))
+  }catch(e){
+   const detailMsg=e.response?.data?.detail
+   const isLockError=e.response?.status===409||(typeof detailMsg==='string'&&detailMsg.toLowerCase().includes('locked'))
+   if(isLockError){
+    setIsLocked(true)
+    setError('Your appraisal has been submitted and is currently locked. Activities cannot be modified unless your HOD requests a revision.')
+   }else{
+    setError(apiErrorMessage(e,'Could not import publication.'))
+   }
+  }finally{
+   setImporting('')
+  }
+ }
  const searchOrcid=async e=>{e.preventDefault();setOrcidBusy(true);setOrcidError('');try{const {data}=await api.get('research/orcid/search/',{params:{q:orcidQuery}});setOrcidResults(data.results||[])}catch(e){setOrcidError(e.response?.data?.detail||'ORCID search failed.')}finally{setOrcidBusy(false)}}
  const linkOrcid=async id=>{setOrcidBusy(true);setOrcidError('');try{await api.patch('auth/me/',{orcid_id:id});const {data}=await api.get('research/orcid/profile/',{params:{orcid_id:id}});setOrcidProfile(data);setMessage('ORCID identifier saved to your profile. Publications still need manual confirmation and evidence.')}catch(e){setOrcidError(apiErrorMessage(e,'Could not save or look up this ORCID profile.'))}finally{setOrcidBusy(false)}}
- return <><PageIntro title="Publication finder" description="Discover scholarly records through Crossref and link a public ORCID researcher profile."/>{user?.google_scholar_url&&<div className="notice-card"><BookOpen size={19}/><div><b>Google Scholar manual reference</b><p>Use your saved public profile to reconcile works manually; FacultyAdvance does not read it.</p><a href={user.google_scholar_url} target="_blank" rel="noreferrer">Open your Google Scholar profile</a></div></div>}<div className="panel search-panel"><form className="search-form" onSubmit={search}><div className="search-input"><Search size={18}/><input value={query} onChange={e=>setQuery(e.target.value)} placeholder="Search by paper title, author or keyword…" required/></div><button className="primary-btn" disabled={busy}>{busy?'Searching…':'Search Crossref'}</button></form><p className="hint">Crossref results are suggestions, not proof of authorship. Confirm each record and attach institutional evidence.</p></div>{error&&<div className="alert error">{error}</div>}{message&&<div className="alert success">{message}</div>}{results.length>0&&<div className="research-results">{results.map((r,i)=><div className="panel research-card" key={r.doi||i}><div className="research-type">CROSSREF RESULT</div><h3>{r.title||'Untitled record'}</h3><p>{r.authors||'Author information not listed'}</p><div className="research-meta"><span>{r.venue||'Venue not listed'}</span><span>DOI: {r.doi||'Not available'}</span></div><button className="secondary-btn" disabled={!r.doi||importing===r.doi} onClick={()=>importDoi(r.doi)}>{importing===r.doi?'Importing…':'Import to my activities'} <ChevronRight size={15}/></button></div>)}</div>}<div className="panel search-panel"><h3>Link your ORCID profile</h3><p className="hint">Search the public ORCID registry, then confirm the matching researcher. This links the identifier to your account; it does not import works or prove authorship.</p><form className="search-form" onSubmit={searchOrcid}><div className="search-input"><Search size={18}/><input value={orcidQuery} onChange={e=>setOrcidQuery(e.target.value)} placeholder="Search ORCID by name or identifier" required/></div><button className="primary-btn" disabled={orcidBusy}>{orcidBusy?'Searching…':'Search ORCID'}</button></form>{orcidError&&<div className="alert error" role="alert">{orcidError}</div>}{orcidProfile&&<div className="status-row"><b>{orcidProfile.display_name}</b><span>{orcidProfile.orcid_id}</span></div>}{orcidResults.map(item=><div className="status-row" key={item.orcid_id}><span>{item.display_name} · {item.orcid_id}</span><button className="secondary-btn" disabled={orcidBusy} onClick={()=>linkOrcid(item.orcid_id)}>Link profile</button></div>)}</div><div className="notice-card"><BookOpen size={19}/><div><b>Google Scholar records</b><p>This app does not scrape Google Scholar. Save your public profile URL in your profile settings, then use it as a manual reference while adding works through Crossref or the activity form. Attach evidence for each claim.</p></div></div></>
+ return <><PageIntro title="Publication finder" description="Discover scholarly records through Crossref and link a public ORCID researcher profile."/>{isLocked&&<div className="alert info" role="status"><Lock size={16}/><span>Your appraisal has been submitted and is currently locked. Activities cannot be modified unless your HOD requests a revision.</span></div>}{user?.google_scholar_url&&<div className="notice-card"><BookOpen size={19}/><div><b>Google Scholar manual reference</b><p>Use your saved public profile to reconcile works manually; FacultyAdvance does not read it.</p><a href={user.google_scholar_url} target="_blank" rel="noreferrer">Open your Google Scholar profile</a></div></div>}<div className="panel search-panel"><form className="search-form" onSubmit={search}><div className="search-input"><Search size={18}/><input value={query} onChange={e=>setQuery(e.target.value)} placeholder="Search by paper title, author or keyword…" required/></div><button className="primary-btn" disabled={busy}>{busy?'Searching…':'Search Crossref'}</button></form><p className="hint">Crossref results are suggestions, not proof of authorship. Confirm each record and attach institutional evidence.</p></div>{error&&<div className="alert error">{error}</div>}{message&&<div className="alert success">{message}</div>}{results.length>0&&<div className="research-results">{results.map((r,i)=><div className="panel research-card" key={r.doi||i}><div className="research-type">CROSSREF RESULT</div><h3>{r.title||'Untitled record'}</h3><p>{r.authors||'Author information not listed'}</p><div className="research-meta"><span>{r.venue||'Venue not listed'}</span><span>DOI: {r.doi||'Not available'}</span></div><button className="secondary-btn" disabled={!r.doi||importing===r.doi||isLocked} title={isLocked?'Appraisal is locked. Activities cannot be imported.':''} onClick={()=>importDoi(r.doi)}>{isLocked?<><Lock size={14}/> Locked</>:(importing===r.doi?'Importing…':'Import to my activities')} <ChevronRight size={15}/></button></div>)}</div>}<div className="panel search-panel"><h3>Link your ORCID profile</h3><p className="hint">Search the public ORCID registry, then confirm the matching researcher. This links the identifier to your account; it does not import works or prove authorship.</p><form className="search-form" onSubmit={searchOrcid}><div className="search-input"><Search size={18}/><input value={orcidQuery} onChange={e=>setOrcidQuery(e.target.value)} placeholder="Search ORCID by name or identifier" required/></div><button className="primary-btn" disabled={orcidBusy}>{orcidBusy?'Searching…':'Search ORCID'}</button></form>{orcidError&&<div className="alert error" role="alert">{orcidError}</div>}{orcidProfile&&<div className="status-row"><b>{orcidProfile.display_name}</b><span>{orcidProfile.orcid_id}</span></div>}{orcidResults.map(item=><div className="status-row" key={item.orcid_id}><span>{item.display_name} · {item.orcid_id}</span><button className="secondary-btn" disabled={orcidBusy} onClick={()=>linkOrcid(item.orcid_id)}>Link profile</button></div>)}</div><div className="notice-card"><BookOpen size={19}/><div><b>Google Scholar records</b><p>This app does not scrape Google Scholar. Save your public profile URL in your profile settings, then use it as a manual reference while adding works through Crossref or the activity form. Attach evidence for each claim.</p></div></div></>
 }
 
 function Appraisal({user}){
