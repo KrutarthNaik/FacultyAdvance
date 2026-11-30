@@ -99,6 +99,29 @@ class ActivityRevision(models.Model):
         ]
 
 
+def is_activity_locked_for_faculty(faculty, activity_date):
+    """
+    Returns True if activities for this faculty and date are locked
+    due to an appraisal submission in a non-editable status (SUBMITTED,
+    UNDER_REVIEW, APPROVED, REJECTED).
+    If status is REVISION or no submission exists, returns False.
+    """
+    if not faculty or not activity_date:
+        return False
+    from .models import AppraisalSubmission
+    return AppraisalSubmission.objects.filter(
+        faculty=faculty,
+        status__in=[
+            AppraisalSubmission.Status.SUBMITTED,
+            AppraisalSubmission.Status.UNDER_REVIEW,
+            AppraisalSubmission.Status.APPROVED,
+            AppraisalSubmission.Status.REJECTED,
+        ],
+        period__start_date__lte=activity_date,
+        period__end_date__gte=activity_date,
+    ).exists()
+
+
 class Activity(models.Model):
     class Category(models.TextChoices):
         PUBLICATION = "PUBLICATION", "Research publication"
@@ -168,24 +191,38 @@ class Activity(models.Model):
         # JSONField accepts only JSON-native values; snapshots include dates and Decimals.
         return json.loads(json.dumps(payload, cls=DjangoJSONEncoder))
 
-    def _has_submitted_appraisal(self):
-        from .models import AppraisalSubmission
+    def get_appraisal_period(self):
+        """Returns the AppraisalPeriod covering this activity's date, or None."""
+        if not self.activity_date:
+            return None
+        return AppraisalPeriod.objects.filter(
+            start_date__lte=self.activity_date,
+            end_date__gte=self.activity_date,
+        ).first()
 
+    def get_submission(self):
+        """Returns the AppraisalSubmission associated with this activity's faculty and period, or None."""
+        period = self.get_appraisal_period()
+        if not period or not self.faculty_id:
+            return None
         return AppraisalSubmission.objects.filter(
             faculty=self.faculty,
-            status__in=[
-                AppraisalSubmission.Status.SUBMITTED,
-                AppraisalSubmission.Status.UNDER_REVIEW,
-                AppraisalSubmission.Status.REVISION,
-                AppraisalSubmission.Status.APPROVED,
-                AppraisalSubmission.Status.REJECTED,
-            ],
-            period__start_date__lte=self.activity_date,
-            period__end_date__gte=self.activity_date,
-        ).exists()
+            period=period,
+        ).first()
 
-    def save(self, *args, **kwargs):
-        if self.pk and self._has_submitted_appraisal():
+    def is_locked(self):
+        return is_activity_locked_for_faculty(self.faculty, self.activity_date)
+
+    def _has_submitted_appraisal(self):
+        return self.is_locked()
+
+    def save(self, *args, actor=None, **kwargs):
+        update_fields = kwargs.get("update_fields")
+        is_reviewer_action = update_fields is not None and set(update_fields).issubset(
+            {"verification_status", "reviewer_note", "updated_at"}
+        )
+        is_admin_action = actor is not None and (actor.is_superuser or getattr(actor, "role", None) == "ADMIN")
+        if self.pk and self.is_locked() and not is_reviewer_action and not is_admin_action:
             raise ValidationError("This activity is frozen because the faculty appraisal has already been submitted.")
         super().save(*args, **kwargs)
         revision_number = ActivityRevision.objects.filter(activity_id=self.pk).count() + 1
@@ -195,10 +232,12 @@ class Activity(models.Model):
             revision_number=revision_number,
             event_type=event_type,
             snapshot=self._snapshot(),
+            actor=actor,
         )
 
-    def delete(self, *args, **kwargs):
-        if self._has_submitted_appraisal():
+    def delete(self, *args, actor=None, **kwargs):
+        is_admin_action = actor is not None and (actor.is_superuser or getattr(actor, "role", None) == "ADMIN")
+        if self.is_locked() and not is_admin_action:
             raise ValidationError("This activity is frozen because the faculty appraisal has already been submitted.")
         activity_id = self.pk
         snapshot = self._snapshot()
@@ -210,6 +249,7 @@ class Activity(models.Model):
             revision_number=revision_number,
             event_type="deleted",
             snapshot=snapshot,
+            actor=actor,
         )
         return result
 
@@ -222,7 +262,9 @@ class EvidenceDocument(models.Model):
 
     def save(self, *args, **kwargs):
         if self.file and not self.original_name:
-            self.original_name = self.file.name.rsplit("/", 1)[-1]
+            import os
+            from django.utils.text import get_valid_filename
+            self.original_name = get_valid_filename(os.path.basename(self.file.name)) or "evidence"
         super().save(*args, **kwargs)
 
 

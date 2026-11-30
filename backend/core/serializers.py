@@ -12,7 +12,16 @@ class UserSerializer(serializers.ModelSerializer):
     class Meta:
         model = User
         fields = ["id", "username", "email", "first_name", "last_name", "role", "employee_code", "department", "designation", "phone", "orcid_id", "google_scholar_url"]
-        read_only_fields = ["id", "role", "employee_code", "department", "designation"]
+        read_only_fields = ["id", "username", "role", "employee_code", "department", "designation"]
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        request = self.context.get("request")
+        user = getattr(request, "user", None)
+        if user and user.is_authenticated and (user.is_superuser or getattr(user, "role", None) in ("ADMIN", User.Role.ADMIN)):
+            for field in ["role", "employee_code", "department", "designation"]:
+                if field in self.fields:
+                    self.fields[field].read_only = False
 
     def validate_google_scholar_url(self, value):
         if not value:
@@ -75,10 +84,12 @@ class ActivitySerializer(serializers.ModelSerializer):
     evidence = EvidenceSerializer(many=True, read_only=True)
     faculty_name = serializers.CharField(source="faculty.get_full_name", read_only=True)
     category_label = serializers.CharField(source="get_category_display", read_only=True)
+    is_locked = serializers.BooleanField(read_only=True)
+
     class Meta:
         model = Activity
-        fields = ["id", "faculty", "faculty_name", "category", "category_label", "title", "description", "activity_date", "end_date", "organizer", "role_or_level", "authors", "journal_or_venue", "doi", "amount", "source", "verification_status", "reviewer_note", "evidence", "created_at"]
-        read_only_fields = ["faculty", "verification_status", "reviewer_note", "source", "created_at"]
+        fields = ["id", "faculty", "faculty_name", "category", "category_label", "title", "description", "activity_date", "end_date", "organizer", "role_or_level", "authors", "journal_or_venue", "doi", "amount", "source", "verification_status", "reviewer_note", "evidence", "is_locked", "created_at"]
+        read_only_fields = ["faculty", "verification_status", "reviewer_note", "source", "is_locked", "created_at"]
 
 class PeriodSerializer(serializers.ModelSerializer):
     class Meta:

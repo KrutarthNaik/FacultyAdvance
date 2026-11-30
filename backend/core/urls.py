@@ -1,7 +1,7 @@
 from django.urls import include, path
 from rest_framework.routers import DefaultRouter
 from rest_framework_simplejwt.views import TokenRefreshView
-from .views import HealthCheckView, RegisterView, VerifyEmailView, ResendVerificationView, PasswordResetRequestView, PasswordResetConfirmView, SecureTokenObtainPairView, MeView, PrivacyExportView, ActivityViewSet, EvidenceUploadView, EvidenceDownloadView, PeriodListView, CriterionViewSet, AppraisalPolicyViewSet, SubmissionViewSet, ScoreView, AuditIntegrityView, DashboardView, NotificationViewSet, CrossrefSearchView, ImportCrossrefView, SubmissionPdfView, OrcidSearchView, OrcidProfileView, GoogleSSOStartView, GoogleSSOCallbackView, GoogleSSOCompleteView
+from .views import HealthCheckView, RegisterView, VerifyEmailView, ResendVerificationView, PasswordResetRequestView, PasswordResetConfirmView, SecureTokenObtainPairView, MeView, PrivacyExportView, ActivityViewSet, EvidenceUploadView, EvidenceDownloadView, PeriodListView, CriterionViewSet, AppraisalPolicyViewSet, SubmissionViewSet, ScoreView, AuditIntegrityView, DashboardView, NotificationViewSet, CrossrefSearchView, ImportCrossrefView, SubmissionPdfView, OrcidSearchView, OrcidProfileView, GoogleSSOStartView, GoogleSSOCallbackView, GoogleSSOCompleteView, UserViewSet
 
 router = DefaultRouter()
 router.register("activities", ActivityViewSet, basename="activity")
@@ -9,6 +9,7 @@ router.register("criteria", CriterionViewSet, basename="criterion")
 router.register("policies", AppraisalPolicyViewSet, basename="policy")
 router.register("submissions", SubmissionViewSet, basename="submission")
 router.register("notifications", NotificationViewSet, basename="notification")
+router.register("users", UserViewSet, basename="user")
 urlpatterns = [
     path("health/", HealthCheckView.as_view(), name="health"),
     path("auth/register/", RegisterView.as_view(), name="register"),

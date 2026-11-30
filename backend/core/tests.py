@@ -1,5 +1,7 @@
+import io
 from datetime import date, timedelta
 from io import StringIO
+from PIL import Image
 from unittest.mock import patch
 
 from urllib.parse import parse_qs, urlsplit
@@ -23,7 +25,7 @@ from config.database import build_database_config
 from config.deployment import build_deployment_security, validate_vercel_runtime
 from config.email import CONSOLE_EMAIL_BACKEND, build_email_config
 from config.security import DEVELOPMENT_SECRET_KEY, validate_secret_key
-from .models import Activity, AppraisalPeriod, Notification, AppraisalPolicy, AuditEvent, GoogleSSOLoginTicket
+from .models import Activity, AppraisalPeriod, AppraisalSubmission, EvidenceDocument, Notification, AppraisalPolicy, AuditEvent, GoogleSSOLoginTicket
 from .services import calculate_appraisal, record_audit_event, verify_audit_chain, scan_uploaded_file
 from .validators import StrongPasswordValidator
 
@@ -775,3 +777,722 @@ class MalwareScannerIntegrationTests(SimpleTestCase):
         with patch("core.services.socket.create_connection", return_value=fake_socket):
             with self.assertRaises(RuntimeError):
                 scan_uploaded_file(upload)
+
+
+class AppraisalSubmissionLockingTests(APITestCase):
+    def setUp(self):
+        self.faculty = User.objects.create_user(
+            username="lock_faculty",
+            password="SecurePassword123!",
+            role=User.Role.FACULTY,
+            department="Computer Science",
+            employee_code="CS101",
+            designation="Assistant Professor",
+        )
+        self.hod = User.objects.create_user(
+            username="lock_hod",
+            password="SecurePassword123!",
+            role=User.Role.HOD,
+            department="Computer Science",
+            employee_code="CS001",
+            designation="Professor & HOD",
+        )
+        self.admin = User.objects.create_user(
+            username="lock_admin",
+            password="SecurePassword123!",
+            role=User.Role.ADMIN,
+        )
+        self.period = AppraisalPeriod.objects.create(
+            name="AY 2026-27",
+            start_date=date(2026, 4, 1),
+            end_date=date(2027, 3, 31),
+            is_active=True,
+        )
+        self.policy = AppraisalPolicy.objects.create(
+            period=self.period,
+            version=1,
+            rules={
+                category: {"points_per_item": 5, "max_points": 25}
+                for category, _ in Activity.Category.choices
+            },
+            status=AppraisalPolicy.Status.APPROVED,
+            approved_by=self.admin,
+            approved_at=timezone.now(),
+        )
+        self.activity = Activity.objects.create(
+            faculty=self.faculty,
+            category=Activity.Category.PUBLICATION,
+            title="Pre-submission paper",
+            activity_date=date(2026, 6, 15),
+        )
+
+    def test_faculty_can_edit_activities_before_submission(self):
+        self.client.force_authenticate(self.faculty)
+        patch_res = self.client.patch(
+            f"/api/activities/{self.activity.id}/",
+            {"title": "Updated pre-submission paper"},
+            format="json",
+        )
+        self.assertEqual(patch_res.status_code, 200)
+        self.activity.refresh_from_db()
+        self.assertEqual(self.activity.title, "Updated pre-submission paper")
+
+        create_res = self.client.post(
+            "/api/activities/",
+            {
+                "category": "PROJECT",
+                "title": "New research project",
+                "activity_date": "2026-07-01",
+            },
+            format="json",
+        )
+        self.assertEqual(create_res.status_code, 201)
+        new_act_id = create_res.data["id"]
+
+        del_res = self.client.delete(f"/api/activities/{new_act_id}/")
+        self.assertEqual(del_res.status_code, 204)
+        self.assertFalse(Activity.objects.filter(pk=new_act_id).exists())
+
+    def test_faculty_cannot_edit_activities_after_submission(self):
+        self.client.force_authenticate(self.faculty)
+        sub_res = self.client.post(
+            "/api/submissions/submit/",
+            {"faculty_statement": "My annual appraisal"},
+            format="json",
+        )
+        self.assertEqual(sub_res.status_code, 201)
+
+        patch_res = self.client.patch(
+            f"/api/activities/{self.activity.id}/",
+            {"title": "Hacked Title"},
+            format="json",
+        )
+        self.assertEqual(patch_res.status_code, 409)
+        self.activity.refresh_from_db()
+        self.assertEqual(self.activity.title, "Pre-submission paper")
+
+        create_res = self.client.post(
+            "/api/activities/",
+            {
+                "category": "PROJECT",
+                "title": "Locked period project",
+                "activity_date": "2026-08-01",
+            },
+            format="json",
+        )
+        self.assertEqual(create_res.status_code, 409)
+
+        del_res = self.client.delete(f"/api/activities/{self.activity.id}/")
+        self.assertEqual(del_res.status_code, 409)
+        self.assertTrue(Activity.objects.filter(pk=self.activity.id).exists())
+
+    def test_faculty_can_edit_activities_when_revision_is_requested(self):
+        submission = AppraisalSubmission.objects.create(
+            faculty=self.faculty,
+            period=self.period,
+            policy=self.policy,
+            total_score=5,
+            status=AppraisalSubmission.Status.SUBMITTED,
+        )
+        submission.status = AppraisalSubmission.Status.REVISION
+        submission.save()
+
+        self.client.force_authenticate(self.faculty)
+        patch_res = self.client.patch(
+            f"/api/activities/{self.activity.id}/",
+            {"title": "Revised title after feedback"},
+            format="json",
+        )
+        self.assertEqual(patch_res.status_code, 200)
+        self.activity.refresh_from_db()
+        self.assertEqual(self.activity.title, "Revised title after feedback")
+
+        create_res = self.client.post(
+            "/api/activities/",
+            {
+                "category": "FDP",
+                "title": "FDP during revision",
+                "activity_date": "2026-09-01",
+            },
+            format="json",
+        )
+        self.assertEqual(create_res.status_code, 201)
+
+    def test_faculty_cannot_edit_activities_after_resubmission(self):
+        submission = AppraisalSubmission.objects.create(
+            faculty=self.faculty,
+            period=self.period,
+            policy=self.policy,
+            total_score=5,
+            status=AppraisalSubmission.Status.REVISION,
+        )
+        self.client.force_authenticate(self.faculty)
+        resub_res = self.client.post(
+            "/api/submissions/submit/",
+            {"faculty_statement": "Resubmitted with updates"},
+            format="json",
+        )
+        self.assertEqual(resub_res.status_code, 200)
+        submission.refresh_from_db()
+        self.assertEqual(submission.status, AppraisalSubmission.Status.SUBMITTED)
+
+        patch_res = self.client.patch(
+            f"/api/activities/{self.activity.id}/",
+            {"title": "Cannot change after resubmission"},
+            format="json",
+        )
+        self.assertEqual(patch_res.status_code, 409)
+
+    def test_crossref_import_cannot_bypass_submission_locking(self):
+        AppraisalSubmission.objects.create(
+            faculty=self.faculty,
+            period=self.period,
+            policy=self.policy,
+            total_score=5,
+            status=AppraisalSubmission.Status.SUBMITTED,
+        )
+        self.client.force_authenticate(self.faculty)
+
+        fake_crossref_response = {
+            "message": {
+                "title": ["Published Work in Locked Period"],
+                "author": [{"given": "Test", "family": "Author"}],
+                "published-print": {"date-parts": [[2026, 7, 20]]},
+                "container-title": ["Journal of Testing"],
+                "DOI": "10.1000/locked.crossref.doi",
+            }
+        }
+        with patch("requests.get") as mock_get:
+            mock_get.return_value.status_code = 200
+            mock_get.return_value.json.return_value = fake_crossref_response
+            res = self.client.post(
+                "/api/research/crossref/import/",
+                {"doi": "10.1000/locked.crossref.doi"},
+                format="json",
+            )
+            self.assertEqual(res.status_code, 409)
+
+    def test_evidence_upload_cannot_bypass_submission_locking(self):
+        AppraisalSubmission.objects.create(
+            faculty=self.faculty,
+            period=self.period,
+            policy=self.policy,
+            total_score=5,
+            status=AppraisalSubmission.Status.SUBMITTED,
+        )
+        self.client.force_authenticate(self.faculty)
+        upload = SimpleUploadedFile("evidence.pdf", b"%PDF-1.4 sample content", content_type="application/pdf")
+        res = self.client.post(
+            f"/api/activities/{self.activity.id}/evidence/",
+            {"file": upload},
+            format="multipart",
+        )
+        self.assertEqual(res.status_code, 409)
+
+    def test_faculty_cannot_change_department_or_employee_code(self):
+        self.client.force_authenticate(self.faculty)
+        res = self.client.patch(
+            "/api/auth/me/",
+            {
+                "department": "Mechanical Engineering",
+                "employee_code": "ME999",
+                "designation": "Dean",
+                "first_name": "NewFirst",
+                "phone": "9998887776",
+            },
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200)
+        self.faculty.refresh_from_db()
+        self.assertEqual(self.faculty.department, "Computer Science")
+        self.assertEqual(self.faculty.employee_code, "CS101")
+        self.assertEqual(self.faculty.designation, "Assistant Professor")
+        self.assertEqual(self.faculty.first_name, "NewFirst")
+        self.assertEqual(self.faculty.phone, "9998887776")
+
+    def test_hod_cannot_change_department_or_role(self):
+        self.client.force_authenticate(self.hod)
+        res = self.client.patch(
+            "/api/auth/me/",
+            {
+                "department": "Civil Engineering",
+                "role": User.Role.ADMIN,
+                "first_name": "NewHodName",
+            },
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200)
+        self.hod.refresh_from_db()
+        self.assertEqual(self.hod.department, "Computer Science")
+        self.assertEqual(self.hod.role, User.Role.HOD)
+        self.assertEqual(self.hod.first_name, "NewHodName")
+
+    def test_reviewer_verification_still_works_after_submission(self):
+        AppraisalSubmission.objects.create(
+            faculty=self.faculty,
+            period=self.period,
+            policy=self.policy,
+            total_score=0,
+            status=AppraisalSubmission.Status.SUBMITTED,
+        )
+        self.client.force_authenticate(self.hod)
+        res = self.client.post(
+            f"/api/activities/{self.activity.id}/verify/",
+            {
+                "verification_status": "VERIFIED",
+                "reviewer_note": "Verified by HOD successfully.",
+            },
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200)
+        self.activity.refresh_from_db()
+        self.assertEqual(self.activity.verification_status, Activity.Verification.VERIFIED)
+        self.assertEqual(self.activity.reviewer_note, "Verified by HOD successfully.")
+
+    def test_activities_in_unrelated_period_remain_editable(self):
+        AppraisalSubmission.objects.create(
+            faculty=self.faculty,
+            period=self.period,
+            policy=self.policy,
+            total_score=5,
+            status=AppraisalSubmission.Status.SUBMITTED,
+        )
+        old_activity = Activity.objects.create(
+            faculty=self.faculty,
+            category=Activity.Category.TEACHING,
+            title="Previous year course",
+            activity_date=date(2025, 5, 10),
+        )
+        self.client.force_authenticate(self.faculty)
+        res = self.client.patch(
+            f"/api/activities/{old_activity.id}/",
+            {"title": "Updated previous year course"},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200)
+        old_activity.refresh_from_db()
+        self.assertEqual(old_activity.title, "Updated previous year course")
+
+    def test_activity_edits_before_submission(self):
+        """Faculty can freely edit activities before submitting an appraisal."""
+        self.client.force_authenticate(self.faculty)
+        res = self.client.patch(
+            f"/api/activities/{self.activity.id}/",
+            {"title": "Updated Before Submission", "description": "New details added"},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200)
+        self.activity.refresh_from_db()
+        self.assertEqual(self.activity.title, "Updated Before Submission")
+        self.assertEqual(self.activity.description, "New details added")
+
+    def test_activity_deletion_before_submission(self):
+        """Faculty can delete their own activities before submitting an appraisal."""
+        self.client.force_authenticate(self.faculty)
+        res = self.client.delete(f"/api/activities/{self.activity.id}/")
+        self.assertEqual(res.status_code, 204)
+        self.assertFalse(Activity.objects.filter(pk=self.activity.id).exists())
+
+    def test_activity_edits_after_submission(self):
+        """Faculty cannot edit activities after submitting an appraisal."""
+        AppraisalSubmission.objects.create(
+            faculty=self.faculty,
+            period=self.period,
+            policy=self.policy,
+            total_score=5,
+            status=AppraisalSubmission.Status.SUBMITTED,
+        )
+        self.client.force_authenticate(self.faculty)
+        res = self.client.patch(
+            f"/api/activities/{self.activity.id}/",
+            {"title": "Attempted Edit After Submission"},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 409)
+        self.activity.refresh_from_db()
+        self.assertEqual(self.activity.title, "Pre-submission paper")
+
+    def test_activity_deletion_after_submission(self):
+        """Faculty cannot delete activities after submitting an appraisal."""
+        AppraisalSubmission.objects.create(
+            faculty=self.faculty,
+            period=self.period,
+            policy=self.policy,
+            total_score=5,
+            status=AppraisalSubmission.Status.SUBMITTED,
+        )
+        self.client.force_authenticate(self.faculty)
+        res = self.client.delete(f"/api/activities/{self.activity.id}/")
+        self.assertEqual(res.status_code, 409)
+        self.assertTrue(Activity.objects.filter(pk=self.activity.id).exists())
+
+    def test_unauthorized_attempts_to_bypass_locking(self):
+        """Attempts to bypass locking via date change, resubmission, other faculty, or model calls are blocked."""
+        submission = AppraisalSubmission.objects.create(
+            faculty=self.faculty,
+            period=self.period,
+            policy=self.policy,
+            total_score=5,
+            status=AppraisalSubmission.Status.SUBMITTED,
+        )
+        # 1. Other faculty cannot edit or delete the activity (403)
+        other_faculty = User.objects.create_user(
+            username="other_faculty_lock",
+            password="SecurePassword123!",
+            role=User.Role.FACULTY,
+            department="Computer Science",
+        )
+        self.client.force_authenticate(other_faculty)
+        res = self.client.patch(
+            f"/api/activities/{self.activity.id}/",
+            {"title": "Hacked by other"},
+            format="json",
+        )
+        self.assertIn(res.status_code, [403, 404])
+
+        # 2. Moving an unlocked activity into a locked period is rejected (409)
+        unlocked_activity = Activity.objects.create(
+            faculty=self.faculty,
+            category=Activity.Category.TEACHING,
+            title="Future activity",
+            activity_date=date(2028, 1, 1),
+        )
+        self.client.force_authenticate(self.faculty)
+        res = self.client.patch(
+            f"/api/activities/{unlocked_activity.id}/",
+            {"activity_date": "2026-06-15"},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 409)
+
+        # 3. Direct model-level save/delete by faculty is blocked with ValidationError
+        with self.assertRaises(ValidationError):
+            self.activity.title = "Direct bypass attempt"
+            self.activity.save()
+
+        with self.assertRaises(ValidationError):
+            self.activity.delete()
+
+        # 4. Attempting to modify submitted appraisal via resubmission is blocked (409)
+        res = self.client.post(
+            "/api/submissions/submit/",
+            {"faculty_statement": "Altered statement"},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 409)
+
+        # 5. Activity helpers correctly identify appraisal period and submission
+        self.assertEqual(self.activity.get_appraisal_period(), self.period)
+        self.assertEqual(self.activity.get_submission(), submission)
+        self.assertTrue(self.activity.is_locked())
+
+
+
+class EvidenceSecurityTests(APITestCase):
+    def setUp(self):
+        self.cs_faculty = User.objects.create_user(
+            username="cs_faculty",
+            password="SecurePassword123!",
+            role=User.Role.FACULTY,
+            department="Computer Science",
+        )
+        self.math_faculty = User.objects.create_user(
+            username="math_faculty",
+            password="SecurePassword123!",
+            role=User.Role.FACULTY,
+            department="Mathematics",
+        )
+        self.cs_hod = User.objects.create_user(
+            username="cs_hod",
+            password="SecurePassword123!",
+            role=User.Role.HOD,
+            department="Computer Science",
+        )
+        self.math_hod = User.objects.create_user(
+            username="math_hod",
+            password="SecurePassword123!",
+            role=User.Role.HOD,
+            department="Mathematics",
+        )
+        self.admin = User.objects.create_user(
+            username="evidence_admin",
+            password="SecurePassword123!",
+            role=User.Role.ADMIN,
+        )
+        self.activity = Activity.objects.create(
+            faculty=self.cs_faculty,
+            category=Activity.Category.PUBLICATION,
+            title="CS Research Paper",
+            activity_date=date(2026, 5, 10),
+        )
+
+    def _create_image_bytes(self, format="PNG"):
+        buf = io.BytesIO()
+        Image.new("RGB", (20, 20), color="blue").save(buf, format=format)
+        return buf.getvalue()
+
+    def test_valid_pdf_upload(self):
+        self.client.force_authenticate(self.cs_faculty)
+        pdf_file = SimpleUploadedFile("cert.pdf", b"%PDF-1.4 sample pdf content\n%%EOF", content_type="application/pdf")
+        res = self.client.post(
+            f"/api/activities/{self.activity.id}/evidence/",
+            {"file": pdf_file},
+            format="multipart",
+        )
+        self.assertEqual(res.status_code, 201)
+        evidence = EvidenceDocument.objects.get(pk=res.data["id"])
+        self.assertEqual(evidence.original_name, "cert.pdf")
+        self.assertTrue(evidence.file.name.endswith(".pdf"))
+        self.assertNotIn("cert.pdf", evidence.file.name)
+
+    def test_valid_image_upload(self):
+        self.client.force_authenticate(self.cs_faculty)
+        png_bytes = self._create_image_bytes("PNG")
+        img_file = SimpleUploadedFile("photo.png", png_bytes, content_type="image/png")
+        res = self.client.post(
+            f"/api/activities/{self.activity.id}/evidence/",
+            {"file": img_file},
+            format="multipart",
+        )
+        self.assertEqual(res.status_code, 201)
+        evidence = EvidenceDocument.objects.get(pk=res.data["id"])
+        self.assertEqual(evidence.original_name, "photo.png")
+        self.assertTrue(evidence.file.name.endswith(".png"))
+
+        jpg_bytes = self._create_image_bytes("JPEG")
+        jpg_file = SimpleUploadedFile("diagram.jpg", jpg_bytes, content_type="image/jpeg")
+        res_jpg = self.client.post(
+            f"/api/activities/{self.activity.id}/evidence/",
+            {"file": jpg_file},
+            format="multipart",
+        )
+        self.assertEqual(res_jpg.status_code, 201)
+
+    def test_invalid_file_extension(self):
+        self.client.force_authenticate(self.cs_faculty)
+        bad_file = SimpleUploadedFile("script.sh", b"#!/bin/bash\necho hello", content_type="text/x-shellscript")
+        res = self.client.post(
+            f"/api/activities/{self.activity.id}/evidence/",
+            {"file": bad_file},
+            format="multipart",
+        )
+        self.assertEqual(res.status_code, 400)
+        self.assertIn("detail", res.data)
+
+        bad_exe = SimpleUploadedFile("program.exe", b"%PDF-1.4 fake", content_type="application/octet-stream")
+        res_exe = self.client.post(
+            f"/api/activities/{self.activity.id}/evidence/",
+            {"file": bad_exe},
+            format="multipart",
+        )
+        self.assertEqual(res_exe.status_code, 400)
+
+    def test_invalid_file_contents(self):
+        self.client.force_authenticate(self.cs_faculty)
+        fake_pdf = SimpleUploadedFile("broken.pdf", b"NOT A VALID PDF CONTENT", content_type="application/pdf")
+        res = self.client.post(
+            f"/api/activities/{self.activity.id}/evidence/",
+            {"file": fake_pdf},
+            format="multipart",
+        )
+        self.assertEqual(res.status_code, 400)
+
+        corrupted_png = SimpleUploadedFile("broken.png", b"CORRUPTED BYTES", content_type="image/png")
+        res_png = self.client.post(
+            f"/api/activities/{self.activity.id}/evidence/",
+            {"file": corrupted_png},
+            format="multipart",
+        )
+        self.assertEqual(res_png.status_code, 400)
+
+        png_bytes = self._create_image_bytes("PNG")
+        mismatched_file = SimpleUploadedFile("mismatch.jpg", png_bytes, content_type="image/jpeg")
+        res_mismatch = self.client.post(
+            f"/api/activities/{self.activity.id}/evidence/",
+            {"file": mismatched_file},
+            format="multipart",
+        )
+        self.assertEqual(res_mismatch.status_code, 400)
+
+    def test_file_larger_than_10_mb(self):
+        self.client.force_authenticate(self.cs_faculty)
+        oversized = SimpleUploadedFile(
+            "large.pdf",
+            b"%PDF-1.4 " + b"0" * (10 * 1024 * 1024 + 10),
+            content_type="application/pdf",
+        )
+        res = self.client.post(
+            f"/api/activities/{self.activity.id}/evidence/",
+            {"file": oversized},
+            format="multipart",
+        )
+        self.assertEqual(res.status_code, 400)
+        self.assertIn("10 MB or smaller", res.data.get("detail", ""))
+
+    def test_faculty_accessing_another_faculty_file(self):
+        pdf_file = SimpleUploadedFile("paper.pdf", b"%PDF-1.4 content", content_type="application/pdf")
+        evidence = EvidenceDocument.objects.create(
+            activity=self.activity,
+            file=pdf_file,
+            original_name="paper.pdf",
+        )
+        self.client.force_authenticate(self.math_faculty)
+        res = self.client.get(f"/api/evidence/{evidence.id}/download/")
+        self.assertEqual(res.status_code, 403)
+
+    def test_hod_accessing_same_department_evidence(self):
+        pdf_file = SimpleUploadedFile("cs_paper.pdf", b"%PDF-1.4 content", content_type="application/pdf")
+        evidence = EvidenceDocument.objects.create(
+            activity=self.activity,
+            file=pdf_file,
+            original_name="cs_paper.pdf",
+        )
+        self.client.force_authenticate(self.cs_hod)
+        res = self.client.get(f"/api/evidence/{evidence.id}/download/")
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(b"".join(res.streaming_content), b"%PDF-1.4 content")
+
+    def test_hod_accessing_another_department_evidence(self):
+        pdf_file = SimpleUploadedFile("cs_paper.pdf", b"%PDF-1.4 content", content_type="application/pdf")
+        evidence = EvidenceDocument.objects.create(
+            activity=self.activity,
+            file=pdf_file,
+            original_name="cs_paper.pdf",
+        )
+        self.client.force_authenticate(self.math_hod)
+        res = self.client.get(f"/api/evidence/{evidence.id}/download/")
+        self.assertEqual(res.status_code, 403)
+
+    def test_administrator_accessing_evidence(self):
+        pdf_file = SimpleUploadedFile("cross_dept.pdf", b"%PDF-1.4 cross dept content", content_type="application/pdf")
+        evidence = EvidenceDocument.objects.create(
+            activity=self.activity,
+            file=pdf_file,
+            original_name="cross_dept.pdf",
+        )
+        self.client.force_authenticate(self.admin)
+        res = self.client.get(f"/api/evidence/{evidence.id}/download/")
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(b"".join(res.streaming_content), b"%PDF-1.4 cross dept content")
+
+    def test_unauthenticated_download_attempt(self):
+        pdf_file = SimpleUploadedFile("open.pdf", b"%PDF-1.4 public content", content_type="application/pdf")
+        evidence = EvidenceDocument.objects.create(
+            activity=self.activity,
+            file=pdf_file,
+            original_name="open.pdf",
+        )
+        self.client.logout()
+        res = self.client.get(f"/api/evidence/{evidence.id}/download/")
+        self.assertEqual(res.status_code, 401)
+
+
+class DepartmentSecurityTests(APITestCase):
+    def setUp(self):
+        self.faculty = User.objects.create_user(
+            username="faculty_dept_sec",
+            email="faculty_dept_sec@example.edu",
+            password="SecurePassword123!",
+            role=User.Role.FACULTY,
+            department="Computer Science",
+            employee_code="DEP001",
+            first_name="Jane",
+            phone="1112223333",
+            email_verified=True,
+        )
+        self.hod = User.objects.create_user(
+            username="hod_dept_sec",
+            email="hod_dept_sec@example.edu",
+            password="SecurePassword123!",
+            role=User.Role.HOD,
+            department="Computer Science",
+            employee_code="HODDEP001",
+            email_verified=True,
+        )
+        self.admin = User.objects.create_user(
+            username="admin_dept_sec",
+            email="admin_dept_sec@example.edu",
+            password="SecurePassword123!",
+            role=User.Role.ADMIN,
+            department="Administration",
+            employee_code="ADMDEP001",
+            email_verified=True,
+        )
+
+    def test_faculty_attempting_to_change_their_department_via_profile(self):
+        """Faculty cannot change their department via PATCH /api/auth/me/."""
+        self.client.force_authenticate(self.faculty)
+        res = self.client.patch(
+            "/api/auth/me/",
+            {"department": "Mechanical Engineering"},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200)
+        self.faculty.refresh_from_db()
+        self.assertEqual(self.faculty.department, "Computer Science")
+
+    def test_faculty_updating_permitted_profile_fields(self):
+        """Faculty can update permitted fields (first_name, phone) while department remains unchanged."""
+        self.client.force_authenticate(self.faculty)
+        res = self.client.patch(
+            "/api/auth/me/",
+            {
+                "first_name": "Janet",
+                "phone": "9998887776",
+                "department": "Civil Engineering",
+            },
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200)
+        self.faculty.refresh_from_db()
+        self.assertEqual(self.faculty.first_name, "Janet")
+        self.assertEqual(self.faculty.phone, "9998887776")
+        self.assertEqual(self.faculty.department, "Computer Science")
+
+    def test_authorized_administrator_changing_a_department(self):
+        """Authorized administrator can update a faculty member's department via /api/users/{id}/."""
+        self.client.force_authenticate(self.admin)
+        res = self.client.patch(
+            f"/api/users/{self.faculty.id}/",
+            {"department": "Electrical Engineering"},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200)
+        self.faculty.refresh_from_db()
+        self.assertEqual(self.faculty.department, "Electrical Engineering")
+
+    def test_unauthorized_faculty_attempting_department_change_via_admin_api(self):
+        """Faculty user attempting department change via /api/users/{id}/ receives 403."""
+        self.client.force_authenticate(self.faculty)
+        res = self.client.patch(
+            f"/api/users/{self.faculty.id}/",
+            {"department": "Electrical Engineering"},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 403)
+        self.faculty.refresh_from_db()
+        self.assertEqual(self.faculty.department, "Computer Science")
+
+    def test_unauthorized_hod_attempting_department_change_via_admin_api(self):
+        """HOD user attempting department change via /api/users/{id}/ receives 403."""
+        self.client.force_authenticate(self.hod)
+        res = self.client.patch(
+            f"/api/users/{self.faculty.id}/",
+            {"department": "Electrical Engineering"},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 403)
+        self.faculty.refresh_from_db()
+        self.assertEqual(self.faculty.department, "Computer Science")
+
+    def test_unauthenticated_user_attempting_department_change(self):
+        """Unauthenticated user attempting department change receives 401."""
+        res = self.client.patch(
+            f"/api/users/{self.faculty.id}/",
+            {"department": "Electrical Engineering"},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 401)
+        self.faculty.refresh_from_db()
+        self.assertEqual(self.faculty.department, "Computer Science")
+

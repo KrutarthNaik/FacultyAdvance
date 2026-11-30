@@ -88,7 +88,7 @@ function App() {
 function Login({ onLogin }) {
   const [username,setUsername]=useState(''); const [password,setPassword]=useState(''); const [error,setError]=useState(''); const [busy,setBusy]=useState(false)
   const submit=async e=>{e.preventDefault();setError('');setBusy(true);try{await onLogin(username,password)}catch(error){setError(error.response?.data?.detail||'Unable to sign in. Check your username and password.')}finally{setBusy(false)}}
-  return <div className="auth-layout"><div className="auth-showcase"><div className="brand light"><div className="brand-mark"><GraduationCap size={22}/></div><b>FacultyAdvance</b></div><div className="showcase-copy"><span className="eyebrow light-text">A SMARTER WAY TO GROW</span><h1>Every achievement.<br/>One academic profile.</h1><p>Bring teaching, research and institutional contributions together in one transparent appraisal workspace.</p><div className="showcase-stats"><div><b>01</b><span>Unified record</span></div><div><b>02</b><span>Evidence-led review</span></div><div><b>03</b><span>Career progression</span></div></div></div><div className="showcase-footer">Faculty appraisal · Research discovery · Digital reporting</div></div><div className="auth-form-wrap"><form className="auth-card" onSubmit={submit}><span className="eyebrow">WELCOME BACK</span><h2>Sign in to your account</h2><p className="muted">Use your university faculty portal credentials.</p>{error&&<div className="alert error" role="alert">{error}</div>}<label>Username<input value={username} onChange={e=>setUsername(e.target.value)} autoComplete="username" required placeholder="Enter username"/></label><label>Password<input type="password" value={password} onChange={e=>setPassword(e.target.value)} autoComplete="current-password" required placeholder="Enter password"/></label><button className="primary-btn full" disabled={busy}>{busy?'Signing in…':'Sign in'}<ChevronRight size={17}/></button><a className="secondary-btn full" href={`${api.defaults.baseURL}auth/google/start/`}>Continue with Google Workspace</a><p className="hint">Available to existing accounts in your configured Workspace domain.</p><p className="auth-switch"><Link to="/reset-password">Forgot password?</Link></p><p className="auth-switch">Need an account? <Link to="/register">Faculty registration</Link></p><p className="auth-switch"><Link to="/resend-verification">Resend email verification</Link></p>{import.meta.env.DEV&&<div className="demo-note"><b>Local demo accounts</b><span>Faculty: faculty / Faculty@12345</span><span>HOD: hod / Hod@12345</span><span>Admin: universityadmin / Admin@12345</span></div>}</form></div></div>
+  return <div className="auth-layout"><div className="auth-showcase"><div className="brand light"><div className="brand-mark"><GraduationCap size={22}/></div><b>FacultyAdvance</b></div><div className="showcase-copy"><span className="eyebrow light-text">A SMARTER WAY TO GROW</span><h1>Every achievement.<br/>One academic profile.</h1><p>Bring teaching, research and institutional contributions together in one transparent appraisal workspace.</p><div className="showcase-stats"><div><b>01</b><span>Unified record</span></div><div><b>02</b><span>Evidence-led review</span></div><div><b>03</b><span>Career progression</span></div></div></div><div className="showcase-footer">Faculty appraisal · Research discovery · Digital reporting</div></div><div className="auth-form-wrap"><form className="auth-card" onSubmit={submit}><span className="eyebrow">WELCOME BACK</span><h2>Sign in to your account</h2><p className="muted">Use your university faculty portal credentials.</p>{error&&<div className="alert error" role="alert">{error}</div>}<label>Username<input value={username} onChange={e=>setUsername(e.target.value)} autoComplete="username" required placeholder="Enter username"/></label><label>Password<input type="password" value={password} onChange={e=>setPassword(e.target.value)} autoComplete="current-password" required placeholder="Enter password"/></label><button className="primary-btn full" disabled={busy}>{busy?'Signing in…':'Sign in'}<ChevronRight size={17}/></button><a className="secondary-btn full" href={`${api.defaults.baseURL}auth/google/start/`}>Continue with Google Workspace</a><p className="hint">Available to existing accounts in your configured Workspace domain.</p><p className="auth-switch"><Link to="/reset-password">Forgot password?</Link></p><p className="auth-switch">Need an account? <Link to="/register">Faculty registration</Link></p><p className="auth-switch"><Link to="/resend-verification">Resend email verification</Link></p></form></div></div>
 }
 
 function GoogleSSOCallback({onLogin}) {
@@ -213,8 +213,25 @@ function Reviews({user}){
 function StatusBadge({status}){const map={VERIFIED:['Verified','good'],APPROVED:['Approved','good'],PENDING:['Pending','warn'],SUBMITTED:['Submitted','info'],UNDER_REVIEW:['Under review','warn'],REVISION:['Revision requested','orange'],REJECTED:['Rejected','bad']};const [label,cls]=map[status]||[status||'Not submitted','neutral'];return <span className={`status-badge ${cls}`}>{label}</span>}
 function EvidenceDownload({evidence}){
  const [busy,setBusy]=useState(false);const [error,setError]=useState('')
- const download=async()=>{setBusy(true);setError('');try{const {data}=await api.get(`evidence/${evidence.id}/download/`,{responseType:'blob'});const url=URL.createObjectURL(data);const link=document.createElement('a');link.href=url;link.download=evidence.original_name||'evidence';link.click();URL.revokeObjectURL(url)}catch{setError('Download unavailable')}finally{setBusy(false)}}
- return <span><button type="button" className="secondary-btn" onClick={download} disabled={busy}>{busy?'Loading…':'View evidence'}</button>{error&&<small role="alert">{error}</small>}</span>
+ const download=async()=>{
+  setBusy(true);setError('')
+  try{
+   const {data}=await api.get(`evidence/${evidence.id}/download/`,{responseType:'blob'})
+   const url=URL.createObjectURL(data)
+   const link=document.createElement('a')
+   link.href=url
+   link.download=evidence.original_name||'evidence'
+   link.click()
+   URL.revokeObjectURL(url)
+  }catch(err){
+   const st=err.response?.status
+   if(st===403)setError('Not authorized to download this file.')
+   else if(st===401)setError('Sign in to access this file.')
+   else if(st===404)setError('Evidence file not found.')
+   else setError('Download failed. Try again.')
+  }finally{setBusy(false)}
+ }
+ return <span className="evidence-download-wrap"><button type="button" className="secondary-btn" onClick={download} disabled={busy}>{busy?'Downloading…':'View evidence'}</button>{error&&<small className="error-text" role="alert" style={{display:'block',color:'#b91c1c',marginTop:'4px'}}>{error}</small>}</span>
 }
 function EmptyState({title,description}){return <div className="empty-state"><div className="empty-icon"><FileText size={22}/></div><b>{title}</b><p>{description}</p></div>}
 

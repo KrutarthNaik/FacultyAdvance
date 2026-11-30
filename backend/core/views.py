@@ -1,9 +1,12 @@
+import os
+import uuid
 import logging
 import hashlib
 import secrets
 from datetime import date, timedelta
 from io import BytesIO
 from xml.sax.saxutils import escape
+from PIL import Image, UnidentifiedImageError
 import requests
 from django.contrib.auth import get_user_model
 from django.contrib.auth import password_validation
@@ -14,6 +17,7 @@ from django.http import HttpResponse
 from django.http import FileResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
+from django.utils.text import get_valid_filename
 from django.db import transaction
 from django.db import DatabaseError, connection
 from rest_framework import generics, status, viewsets, filters
@@ -29,7 +33,7 @@ from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import getSampleStyleSheet
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, LongTable, TableStyle
-from .models import Activity, EvidenceDocument, AppraisalPeriod, AppraisalSubmission, Review, Notification, AppraisalCriterion, AppraisalPolicy, GoogleSSOLoginTicket
+from .models import Activity, EvidenceDocument, AppraisalPeriod, AppraisalSubmission, Review, Notification, AppraisalCriterion, AppraisalPolicy, GoogleSSOLoginTicket, is_activity_locked_for_faculty
 from .serializers import RegisterSerializer, UserSerializer, ActivitySerializer, EvidenceSerializer, PeriodSerializer, SubmissionSerializer, ReviewSerializer, NotificationSerializer, CriterionSerializer, AppraisalPolicySerializer, StrongTokenObtainPairSerializer
 from .permissions import IsReviewerOrAdmin, IsAdminRole, IsActivityOwnerOrAdmin
 from .services import calculate_appraisal, record_audit_event, scan_uploaded_file
@@ -307,10 +311,10 @@ class SecureTokenObtainPairView(TokenObtainPairView):
 
 class MeView(APIView):
     def get(self, request):
-        return Response(UserSerializer(request.user).data)
+        return Response(UserSerializer(request.user, context={"request": request}).data)
     def patch(self, request):
         previous_email = request.user.email
-        serializer = UserSerializer(request.user, data=request.data, partial=True)
+        serializer = UserSerializer(request.user, data=request.data, partial=True, context={"request": request})
         serializer.is_valid(raise_exception=True)
         user = serializer.save()
         if user.email != previous_email:
@@ -331,6 +335,33 @@ class MeView(APIView):
             details={"email_changed": user.email != previous_email},
         )
         return Response(serializer.data)
+
+class UserViewSet(viewsets.ModelViewSet):
+    queryset = User.objects.all().order_by("id")
+    serializer_class = UserSerializer
+    permission_classes = [IsAdminRole]
+    filter_backends = [filters.SearchFilter, filters.OrderingFilter]
+    search_fields = ["username", "first_name", "last_name", "employee_code", "department"]
+    ordering_fields = ["username", "first_name", "last_name", "department", "date_joined"]
+
+    def perform_create(self, serializer):
+        user = serializer.save()
+        record_audit_event(
+            actor=self.request.user,
+            event_type="account_provisioned",
+            instance=user,
+            details={"role": user.role},
+        )
+
+    def perform_update(self, serializer):
+        user = serializer.save()
+        changed_fields = sorted(serializer.validated_data.keys())
+        record_audit_event(
+            actor=self.request.user,
+            event_type="account_updated",
+            instance=user,
+            details={"changed_fields": changed_fields},
+        )
 
 class PrivacyExportView(APIView):
     def get(self, request):
@@ -383,6 +414,19 @@ class ActivityViewSet(viewsets.ModelViewSet):
         if faculty_id:
             qs = qs.filter(faculty_id=faculty_id)
         return qs
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        activity_date = serializer.validated_data.get("activity_date") or timezone.localdate()
+        if request.user.role == "FACULTY" and is_activity_locked_for_faculty(request.user, activity_date):
+            return Response(
+                {"detail": "Activities for this appraisal period are locked because an appraisal has been submitted."},
+                status=status.HTTP_409_CONFLICT,
+            )
+        self.perform_create(serializer)
+        headers = self.get_success_headers(serializer.data)
+        return Response(serializer.data, status=status.HTTP_201_CREATED, headers=headers)
+
     def perform_create(self, serializer):
         activity = serializer.save(faculty=self.request.user)
         record_audit_event(
@@ -392,12 +436,31 @@ class ActivityViewSet(viewsets.ModelViewSet):
             details={"category": activity.category},
         )
 
+    def update(self, request, *args, **kwargs):
+        partial = kwargs.pop("partial", False)
+        instance = self.get_object()
+        if request.user.role == "FACULTY" and is_activity_locked_for_faculty(instance.faculty, instance.activity_date):
+            return Response(
+                {"detail": "This activity is locked because the faculty appraisal for this period has been submitted."},
+                status=status.HTTP_409_CONFLICT,
+            )
+        serializer = self.get_serializer(instance, data=request.data, partial=partial)
+        serializer.is_valid(raise_exception=True)
+        new_date = serializer.validated_data.get("activity_date")
+        if new_date and new_date != instance.activity_date and request.user.role == "FACULTY" and is_activity_locked_for_faculty(instance.faculty, new_date):
+            return Response(
+                {"detail": "Cannot move an activity into a locked appraisal period."},
+                status=status.HTTP_409_CONFLICT,
+            )
+        self.perform_update(serializer)
+        return Response(serializer.data)
+
     def perform_update(self, serializer):
         activity = serializer.instance
-        if activity and activity._has_submitted_appraisal():
+        if self.request.user.role == "FACULTY" and is_activity_locked_for_faculty(activity.faculty, activity.activity_date):
             raise DjangoValidationError("This activity is frozen because the faculty appraisal has already been submitted.")
         changed_fields = sorted(serializer.validated_data.keys())
-        activity = serializer.save()
+        activity = serializer.save(actor=self.request.user)
         record_audit_event(
             actor=self.request.user,
             event_type="activity_updated",
@@ -405,9 +468,19 @@ class ActivityViewSet(viewsets.ModelViewSet):
             details={"changed_fields": changed_fields},
         )
 
+    def destroy(self, request, *args, **kwargs):
+        instance = self.get_object()
+        if request.user.role == "FACULTY" and is_activity_locked_for_faculty(instance.faculty, instance.activity_date):
+            return Response(
+                {"detail": "This activity is locked because the faculty appraisal for this period has been submitted."},
+                status=status.HTTP_409_CONFLICT,
+            )
+        self.perform_destroy(instance)
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
     @transaction.atomic
     def perform_destroy(self, instance):
-        if instance._has_submitted_appraisal():
+        if self.request.user.role == "FACULTY" and is_activity_locked_for_faculty(instance.faculty, instance.activity_date):
             raise DjangoValidationError("This activity is frozen because the faculty appraisal has already been submitted.")
         record_audit_event(
             actor=self.request.user,
@@ -415,7 +488,7 @@ class ActivityViewSet(viewsets.ModelViewSet):
             instance=instance,
             details={"category": instance.category},
         )
-        instance.delete()
+        instance.delete(actor=self.request.user)
     def get_permissions(self):
         if self.action == "verify":
             return [IsReviewerOrAdmin()]
@@ -464,44 +537,104 @@ class ActivityViewSet(viewsets.ModelViewSet):
         return Response(ActivitySerializer(activity).data)
 
 class EvidenceUploadView(generics.CreateAPIView):
+    permission_classes = [IsAuthenticated]
     serializer_class = EvidenceSerializer
     parser_classes = [MultiPartParser, FormParser]
+
     def post(self, request, activity_id):
         activity = get_object_or_404(Activity, pk=activity_id)
         if activity.faculty_id != request.user.id and request.user.role not in ("HOD", "ADMIN") and not request.user.is_superuser:
             return Response({"detail": "Not allowed."}, status=403)
         if request.user.role == "HOD" and activity.faculty.department != request.user.department:
             return Response({"detail": "Not allowed."}, status=403)
+        if request.user.role == "FACULTY" and is_activity_locked_for_faculty(activity.faculty, activity.activity_date):
+            return Response(
+                {"detail": "Evidence cannot be uploaded because the appraisal for this period has already been submitted."},
+                status=status.HTTP_409_CONFLICT,
+            )
         upload = request.FILES.get("file")
         if not upload:
             return Response({"detail": "Select a file."}, status=400)
+
         from django.conf import settings
-        max_upload_bytes = settings.EVIDENCE_UPLOAD_MAX_BYTES
+        max_upload_bytes = getattr(settings, "EVIDENCE_UPLOAD_MAX_BYTES", 10 * 1024 * 1024)
         if upload.size > max_upload_bytes:
             max_upload_mb = max_upload_bytes // (1024 * 1024)
             return Response(
                 {"detail": f"File must be {max_upload_mb} MB or smaller."},
                 status=400,
             )
-        extension = upload.name.rsplit(".", 1)[-1].lower() if "." in upload.name else ""
+
+        original_raw_name = upload.name or ""
+        clean_name = os.path.basename(original_raw_name)
+        if "." not in clean_name:
+            return Response({"detail": "Only PDF, PNG, JPG, and JPEG files are supported."}, status=400)
+        extension = clean_name.rsplit(".", 1)[-1].lower()
         if extension not in {"pdf", "png", "jpg", "jpeg"}:
-            return Response({"detail": "Only PDF, PNG and JPG files are accepted."}, status=400)
+            return Response({"detail": "Only PDF, PNG, JPG, and JPEG files are supported."}, status=400)
+
+        header = upload.read(1024)
+        upload.seek(0)
+
+        if extension == "pdf":
+            if not header.startswith(b"%PDF-"):
+                return Response(
+                    {"detail": "The uploaded PDF file is invalid or corrupted (missing %PDF- signature)."},
+                    status=400,
+                )
+        elif extension in {"png", "jpg", "jpeg"}:
+            try:
+                image = Image.open(upload)
+                image.verify()
+                image_format = (image.format or "").upper()
+            except Exception:
+                return Response(
+                    {"detail": "The uploaded image file is invalid or corrupted."},
+                    status=400,
+                )
+            finally:
+                upload.seek(0)
+
+            if extension == "png" and image_format != "PNG":
+                return Response(
+                    {"detail": f"File extension (.png) does not match the image content ({image_format.lower()})."},
+                    status=400,
+                )
+            if extension in {"jpg", "jpeg"} and image_format != "JPEG":
+                return Response(
+                    {"detail": f"File extension (.{extension}) does not match the image content ({image_format.lower()})."},
+                    status=400,
+                )
+
         try:
             if not scan_uploaded_file(upload):
                 return Response({"detail": "Uploaded file failed malware scanning."}, status=400)
         except RuntimeError:
             logger.exception("Malware scan failed for evidence upload by user %s.", request.user.pk)
             return Response({"detail": "Malware scan is unavailable; upload rejected."}, status=503)
-        evidence = EvidenceDocument.objects.create(activity=activity, file=upload)
+        finally:
+            upload.seek(0)
+
+        sanitized_original_name = get_valid_filename(clean_name) or f"evidence.{extension}"
+        storage_filename = f"{uuid.uuid4().hex}.{extension}"
+        upload.name = storage_filename
+
+        evidence = EvidenceDocument.objects.create(
+            activity=activity,
+            file=upload,
+            original_name=sanitized_original_name,
+        )
         record_audit_event(
             actor=request.user,
             event_type="evidence_uploaded",
             instance=evidence,
             details={"activity_id": activity.pk, "file_name": evidence.original_name},
         )
-        return Response(EvidenceSerializer(evidence).data, status=201)
+        return Response(EvidenceSerializer(evidence, context={"request": request}).data, status=201)
 
 class EvidenceDownloadView(APIView):
+    permission_classes = [IsAuthenticated]
+
     def get(self, request, evidence_id):
         evidence = get_object_or_404(
             EvidenceDocument.objects.select_related("activity__faculty"),
@@ -509,9 +642,9 @@ class EvidenceDownloadView(APIView):
         )
         faculty = evidence.activity.faculty
         if request.user.role == "FACULTY" and faculty.pk != request.user.pk:
-            return Response({"detail": "Not allowed."}, status=403)
+            return Response({"detail": "You can only download evidence for your own activities."}, status=403)
         if request.user.role == "HOD" and faculty.department != request.user.department:
-            return Response({"detail": "Not allowed."}, status=403)
+            return Response({"detail": "You can only download evidence for faculty in your department."}, status=403)
         if request.user.role not in ("FACULTY", "HOD", "ADMIN") and not request.user.is_superuser:
             return Response({"detail": "Not allowed."}, status=403)
         record_audit_event(
@@ -520,11 +653,25 @@ class EvidenceDownloadView(APIView):
             instance=evidence,
             details={"activity_id": evidence.activity_id},
         )
+        try:
+            file_handle = evidence.file.open("rb")
+        except (FileNotFoundError, OSError, ValueError):
+            return Response({"detail": "Evidence file not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        ext = (evidence.original_name or evidence.file.name).rsplit(".", 1)[-1].lower()
+        content_type_map = {
+            "pdf": "application/pdf",
+            "png": "image/png",
+            "jpg": "image/jpeg",
+            "jpeg": "image/jpeg",
+        }
+        content_type = content_type_map.get(ext, "application/octet-stream")
+
         return FileResponse(
-            evidence.file.open("rb"),
+            file_handle,
             as_attachment=True,
             filename=evidence.original_name or "evidence",
-            content_type="application/octet-stream",
+            content_type=content_type,
         )
 
 class PeriodListView(generics.ListAPIView):
@@ -806,6 +953,11 @@ class ImportCrossrefView(APIView):
             parts = published.get("date-parts", [[date.today().year]])
             ymd = parts[0] + [1, 1]
             activity_date = date(ymd[0], ymd[1], ymd[2])
+            if request.user.role == "FACULTY" and is_activity_locked_for_faculty(request.user, activity_date):
+                return Response(
+                    {"detail": "Publications cannot be imported into an appraisal period with a submitted appraisal."},
+                    status=status.HTTP_409_CONFLICT,
+                )
             activity = Activity.objects.create(faculty=request.user, category="PUBLICATION", title=title[:300], authors=", ".join(authors)[:500], journal_or_venue=(item.get("container-title") or [""])[0][:300], doi=item.get("DOI", doi), activity_date=activity_date, source="CROSSREF", description="Imported from Crossref. Please confirm details and upload supporting evidence.")
             return Response(ActivitySerializer(activity).data, status=201)
         except (requests.RequestException, KeyError, ValueError, IndexError) as exc:
