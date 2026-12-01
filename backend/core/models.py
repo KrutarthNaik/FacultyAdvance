@@ -108,15 +108,9 @@ def is_activity_locked_for_faculty(faculty, activity_date):
     """
     if not faculty or not activity_date:
         return False
-    from .models import AppraisalSubmission
     return AppraisalSubmission.objects.filter(
         faculty=faculty,
-        status__in=[
-            AppraisalSubmission.Status.SUBMITTED,
-            AppraisalSubmission.Status.UNDER_REVIEW,
-            AppraisalSubmission.Status.APPROVED,
-            AppraisalSubmission.Status.REJECTED,
-        ],
+        status__in=AppraisalSubmission.LOCKED_STATUSES,
         period__start_date__lte=activity_date,
         period__end_date__gte=activity_date,
     ).exists()
@@ -224,6 +218,11 @@ class Activity(models.Model):
         is_admin_action = actor is not None and (actor.is_superuser or getattr(actor, "role", None) == "ADMIN")
         if self.pk and self.is_locked() and not is_reviewer_action and not is_admin_action:
             raise ValidationError("This activity is frozen because the faculty appraisal has already been submitted.")
+        previous_date = (
+            type(self).objects.filter(pk=self.pk).values_list("activity_date", flat=True).first()
+            if self.pk
+            else None
+        )
         super().save(*args, **kwargs)
         revision_number = ActivityRevision.objects.filter(activity_id=self.pk).count() + 1
         event_type = "created" if revision_number == 1 else "updated"
@@ -234,12 +233,19 @@ class Activity(models.Model):
             snapshot=self._snapshot(),
             actor=actor,
         )
+        from .services import recalculate_editable_submissions
+        recalculate_editable_submissions(
+            self.faculty,
+            dates=[d for d in {previous_date, self.activity_date} if d is not None],
+        )
 
     def delete(self, *args, actor=None, **kwargs):
         is_admin_action = actor is not None and (actor.is_superuser or getattr(actor, "role", None) == "ADMIN")
         if self.is_locked() and not is_admin_action:
             raise ValidationError("This activity is frozen because the faculty appraisal has already been submitted.")
         activity_id = self.pk
+        faculty = self.faculty
+        activity_date = self.activity_date
         snapshot = self._snapshot()
         result = super().delete(*args, **kwargs)
         last_revision = ActivityRevision.objects.filter(activity_id=activity_id).order_by("-revision_number").first()
@@ -250,6 +256,11 @@ class Activity(models.Model):
             event_type="deleted",
             snapshot=snapshot,
             actor=actor,
+        )
+        from .services import recalculate_editable_submissions
+        recalculate_editable_submissions(
+            faculty,
+            dates=[activity_date] if activity_date is not None else None,
         )
         return result
 
@@ -399,6 +410,16 @@ class AppraisalSubmission(models.Model):
         APPROVED = "APPROVED", "Approved"
         REJECTED = "REJECTED", "Rejected"
 
+    LOCKED_STATUSES = {
+        Status.SUBMITTED,
+        Status.UNDER_REVIEW,
+        Status.APPROVED,
+        Status.REJECTED,
+    }
+    EDITABLE_STATUSES = {
+        Status.REVISION,
+    }
+
     faculty = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="submissions")
     period = models.ForeignKey(AppraisalPeriod, on_delete=models.PROTECT, related_name="submissions")
     policy = models.ForeignKey(
@@ -410,6 +431,7 @@ class AppraisalSubmission(models.Model):
     )
     status = models.CharField(max_length=20, choices=Status.choices, default=Status.SUBMITTED)
     total_score = models.DecimalField(max_digits=10, decimal_places=2, default=0)
+    score_snapshot = models.JSONField(default=dict, blank=True)
     faculty_statement = models.TextField(blank=True)
     submitted_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -418,8 +440,79 @@ class AppraisalSubmission(models.Model):
         unique_together = ("faculty", "period")
         ordering = ["-submitted_at"]
 
+    def save(self, *args, **kwargs):
+        if self.pk:
+            previous = (
+                type(self)
+                .objects.filter(pk=self.pk)
+                .values("status", "total_score", "score_snapshot")
+                .first()
+            )
+            if (
+                previous
+                and previous["status"] in self.LOCKED_STATUSES
+                and self.status in self.LOCKED_STATUSES
+            ):
+                from decimal import Decimal
+                current_score = Decimal(str(self.total_score)).quantize(Decimal("0.01"))
+                if (
+                    current_score != previous["total_score"]
+                    or self.score_snapshot != previous["score_snapshot"]
+                ):
+                    raise ValidationError(
+                        "Submitted appraisal scores cannot be modified while the appraisal is locked."
+                    )
+        super().save(*args, **kwargs)
+
     def __str__(self):
         return f"{self.faculty} ? {self.period}"
+
+
+class AppraisalSubmissionSnapshot(models.Model):
+    submission = models.ForeignKey(
+        AppraisalSubmission,
+        on_delete=models.CASCADE,
+        related_name="snapshots",
+    )
+    version_number = models.PositiveIntegerField()
+    policy = models.ForeignKey(
+        AppraisalPolicy,
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="submission_snapshots",
+    )
+    total_score = models.DecimalField(max_digits=10, decimal_places=2, default=0)
+    score_snapshot = models.JSONField(default=dict)
+    faculty_statement = models.TextField(blank=True)
+    submitted_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="submitted_appraisal_snapshots",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-version_number"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["submission", "version_number"],
+                name="unique_submission_snapshot_version",
+            )
+        ]
+
+    def save(self, *args, **kwargs):
+        if self.pk:
+            raise ValidationError("Appraisal submission snapshots are immutable.")
+        super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValidationError("Appraisal submission snapshots are immutable.")
+
+    def __str__(self):
+        return f"{self.submission} ? snapshot v{self.version_number}"
 
 
 class Review(models.Model):

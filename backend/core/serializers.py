@@ -4,7 +4,18 @@ from urllib.parse import urlparse, parse_qs
 from rest_framework import serializers
 from django.core.exceptions import ValidationError as DjangoValidationError
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
-from .models import Activity, EvidenceDocument, AppraisalPeriod, AppraisalSubmission, Review, Notification, AppraisalCriterion, AppraisalPolicy, ActivityRevision
+from .models import (
+    Activity,
+    EvidenceDocument,
+    AppraisalPeriod,
+    AppraisalSubmission,
+    AppraisalSubmissionSnapshot,
+    Review,
+    Notification,
+    AppraisalCriterion,
+    AppraisalPolicy,
+    ActivityRevision,
+)
 
 User = get_user_model()
 
@@ -133,6 +144,21 @@ class ReviewSerializer(serializers.ModelSerializer):
         fields = ["id", "reviewer_name", "decision", "comments", "created_at"]
         read_only_fields = ["id", "reviewer_name", "created_at"]
 
+class SubmissionSnapshotSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = AppraisalSubmissionSnapshot
+        fields = [
+            "id",
+            "version_number",
+            "policy",
+            "total_score",
+            "score_snapshot",
+            "faculty_statement",
+            "submitted_by",
+            "created_at",
+        ]
+        read_only_fields = fields
+
 class SubmissionSerializer(serializers.ModelSerializer):
     faculty_name = serializers.CharField(source="faculty.get_full_name", read_only=True)
     employee_code = serializers.CharField(source="faculty.employee_code", read_only=True)
@@ -140,10 +166,11 @@ class SubmissionSerializer(serializers.ModelSerializer):
     designation = serializers.CharField(source="faculty.designation", read_only=True)
     period_name = serializers.CharField(source="period.name", read_only=True)
     reviews = ReviewSerializer(many=True, read_only=True)
+    snapshots = SubmissionSnapshotSerializer(many=True, read_only=True)
     class Meta:
         model = AppraisalSubmission
-        fields = ["id", "faculty", "faculty_name", "employee_code", "department", "designation", "period", "period_name", "policy", "status", "total_score", "faculty_statement", "submitted_at", "updated_at", "reviews"]
-        read_only_fields = ["faculty", "status", "total_score", "submitted_at", "updated_at"]
+        fields = ["id", "faculty", "faculty_name", "employee_code", "department", "designation", "period", "period_name", "policy", "status", "total_score", "score_snapshot", "snapshots", "faculty_statement", "submitted_at", "updated_at", "reviews"]
+        read_only_fields = ["faculty", "policy", "status", "total_score", "score_snapshot", "snapshots", "submitted_at", "updated_at"]
 
 class NotificationSerializer(serializers.ModelSerializer):
     class Meta:

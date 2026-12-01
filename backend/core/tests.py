@@ -25,7 +25,7 @@ from config.database import build_database_config
 from config.deployment import build_deployment_security, validate_vercel_runtime
 from config.email import CONSOLE_EMAIL_BACKEND, build_email_config
 from config.security import DEVELOPMENT_SECRET_KEY, validate_secret_key
-from .models import Activity, AppraisalPeriod, AppraisalSubmission, EvidenceDocument, Notification, AppraisalPolicy, AuditEvent, GoogleSSOLoginTicket
+from .models import Activity, AppraisalPeriod, AppraisalSubmission, AppraisalSubmissionSnapshot, EvidenceDocument, Notification, AppraisalPolicy, AuditEvent, GoogleSSOLoginTicket
 from .services import calculate_appraisal, record_audit_event, verify_audit_chain, scan_uploaded_file
 from .validators import StrongPasswordValidator
 
@@ -1495,4 +1495,639 @@ class DepartmentSecurityTests(APITestCase):
         self.assertEqual(res.status_code, 401)
         self.faculty.refresh_from_db()
         self.assertEqual(self.faculty.department, "Computer Science")
+
+
+class AppraisalRevisionWorkflowTests(APITestCase):
+    """
+    Tests for the controlled appraisal revision and resubmission workflow:
+    - Draft -> Submitted -> Revision Requested -> Edited -> Resubmitted -> Reviewed
+    - Mandatory reviewer comments for revision
+    - Preservation of previous review comments and decisions
+    - Permission checks on revision requests and editing locked records
+    - Prevention of faculty manually altering submission status
+    """
+
+    def setUp(self):
+        self.period = AppraisalPeriod.objects.create(
+            name="2026-2027",
+            start_date=date(2026, 1, 1),
+            end_date=date(2026, 12, 31),
+            is_active=True,
+        )
+        self.dept_cs = "Computer Science"
+        self.dept_ee = "Electrical Engineering"
+
+        self.faculty = User.objects.create_user(
+            username="faculty_rev",
+            email="faculty_rev@example.com",
+            password="StrongPassword123!",
+            role=User.Role.FACULTY,
+            department=self.dept_cs,
+            employee_code="EMP-REV-01",
+        )
+        self.hod_cs = User.objects.create_user(
+            username="hod_rev_cs",
+            email="hod_rev_cs@example.com",
+            password="StrongPassword123!",
+            role=User.Role.HOD,
+            department=self.dept_cs,
+            employee_code="EMP-HOD-01",
+        )
+        self.hod_other = User.objects.create_user(
+            username="hod_rev_other",
+            email="hod_rev_other@example.com",
+            password="StrongPassword123!",
+            role=User.Role.HOD,
+            department=self.dept_ee,
+            employee_code="EMP-HOD-02",
+        )
+        self.admin = User.objects.create_user(
+            username="admin_rev",
+            email="admin_rev@example.com",
+            password="StrongPassword123!",
+            role=User.Role.ADMIN,
+            department=self.dept_cs,
+            employee_code="EMP-ADM-01",
+        )
+
+        all_rules = {category: {"points_per_item": 10} for category, _ in Activity.Category.choices}
+        self.policy = AppraisalPolicy.objects.create(
+            period=self.period,
+            version=1,
+            rules=all_rules,
+            status=AppraisalPolicy.Status.APPROVED,
+            approved_by=self.admin,
+            approved_at=timezone.now(),
+        )
+
+        self.activity = Activity.objects.create(
+            faculty=self.faculty,
+            category=Activity.Category.PUBLICATION,
+            title="Initial Research Paper",
+            activity_date=date(2026, 6, 1),
+        )
+
+    def test_full_appraisal_revision_and_resubmission_lifecycle(self):
+        """
+        Lifecycle: Draft -> Submitted -> Revision Requested -> Edited -> Resubmitted -> Reviewed
+        """
+        # 1. Draft phase: faculty can edit
+        self.client.force_authenticate(self.faculty)
+        res = self.client.patch(
+            f"/api/activities/{self.activity.id}/",
+            {"title": "Draft Research Paper"},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200)
+
+        # 2. Submitted phase: activities become locked
+        res = self.client.post("/api/submissions/submit/", {"faculty_statement": "My initial submission"}, format="json")
+        self.assertEqual(res.status_code, 201)
+        sub_id = res.data["id"]
+
+        # Attempt to edit while submitted -> 409
+        res = self.client.patch(
+            f"/api/activities/{self.activity.id}/",
+            {"title": "Attempted Edit While Submitted"},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 409)
+
+        # 3. Revision Requested: HOD requests revision with comment
+        self.client.force_authenticate(self.hod_cs)
+        rev_res = self.client.post(
+            f"/api/submissions/{sub_id}/review/",
+            {"decision": "REVISION", "comments": "Please update your publication details and attach certificate."},
+            format="json",
+        )
+        self.assertEqual(rev_res.status_code, 200)
+        self.assertEqual(rev_res.data["status"], "REVISION")
+
+        # 4. Edited phase: faculty can edit during revision
+        self.client.force_authenticate(self.faculty)
+        res = self.client.patch(
+            f"/api/activities/{self.activity.id}/",
+            {"title": "Revised Research Paper With Full Journal Citation"},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200)
+        self.activity.refresh_from_db()
+        self.assertEqual(self.activity.title, "Revised Research Paper With Full Journal Citation")
+
+        # 5. Resubmitted phase: faculty resubmits, appraisal and activities re-lock
+        res = self.client.post(
+            "/api/submissions/submit/",
+            {"faculty_statement": "Updated publications as requested by HOD."},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.data["status"], "SUBMITTED")
+
+        # Confirm activity is re-locked
+        res = self.client.patch(
+            f"/api/activities/{self.activity.id}/",
+            {"title": "Edit After Resubmission"},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 409)
+
+        # 6. Reviewed phase: HOD approves final submission
+        self.client.force_authenticate(self.hod_cs)
+        final_res = self.client.post(
+            f"/api/submissions/{sub_id}/review/",
+            {"decision": "APPROVED", "comments": "Revisions accepted. Well done."},
+            format="json",
+        )
+        self.assertEqual(final_res.status_code, 200)
+        self.assertEqual(final_res.data["status"], "APPROVED")
+
+        # Preserves both review decisions/comments
+        reviews = final_res.data["reviews"]
+        self.assertEqual(len(reviews), 2)
+        decisions = [r["decision"] for r in reviews]
+        self.assertIn("REVISION", decisions)
+        self.assertIn("APPROVED", decisions)
+
+    def test_revision_requires_mandatory_comments(self):
+        """HOD requesting revision without comments gets 400 validation error."""
+        self.client.force_authenticate(self.faculty)
+        res = self.client.post("/api/submissions/submit/", {}, format="json")
+        sub_id = res.data["id"]
+
+        self.client.force_authenticate(self.hod_cs)
+        # Empty comments
+        res = self.client.post(
+            f"/api/submissions/{sub_id}/review/",
+            {"decision": "REVISION", "comments": ""},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 400)
+        self.assertIn("mandatory", res.data["detail"].lower())
+
+        # Whitespace-only comments
+        res = self.client.post(
+            f"/api/submissions/{sub_id}/review/",
+            {"decision": "REVISION", "comments": "   "},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 400)
+
+        # Valid non-empty comments succeeds
+        res = self.client.post(
+            f"/api/submissions/{sub_id}/review/",
+            {"decision": "REVISION", "comments": "Specific changes needed"},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200)
+
+    def test_unauthorized_users_cannot_request_revision(self):
+        """Faculty or HOD from another department cannot request revision."""
+        self.client.force_authenticate(self.faculty)
+        res = self.client.post("/api/submissions/submit/", {}, format="json")
+        sub_id = res.data["id"]
+
+        # Faculty cannot review their own submission
+        res = self.client.post(
+            f"/api/submissions/{sub_id}/review/",
+            {"decision": "REVISION", "comments": "Faculty trying to review"},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 403)
+
+        # HOD from another department cannot review (filtered out of queryset or 403)
+        self.client.force_authenticate(self.hod_other)
+        res = self.client.post(
+            f"/api/submissions/{sub_id}/review/",
+            {"decision": "REVISION", "comments": "HOD other department"},
+            format="json",
+        )
+        self.assertIn(res.status_code, [403, 404])
+
+    def test_faculty_cannot_manually_change_submission_status(self):
+        """Faculty cannot patch or post status directly to bypass review."""
+        self.client.force_authenticate(self.faculty)
+        res = self.client.post("/api/submissions/submit/", {}, format="json")
+        sub_id = res.data["id"]
+
+        # Attempt to patch status
+        res = self.client.patch(
+            f"/api/submissions/{sub_id}/",
+            {"status": "REVISION"},
+            format="json",
+        )
+        # SubmissionViewSet is ReadOnlyModelViewSet so patch is 405 Method Not Allowed
+        self.assertEqual(res.status_code, 405)
+
+        # Attempt to call review action
+        res = self.client.post(
+            f"/api/submissions/{sub_id}/review/",
+            {"decision": "REVISION", "comments": "Hacking status"},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 403)
+
+    def test_activities_in_other_periods_remain_isolated_during_revision(self):
+        """Revision only unlocks activities within the submitted period."""
+        # Create an earlier period with an approved submission
+        earlier_period = AppraisalPeriod.objects.create(
+            name="2025-2026",
+            start_date=date(2025, 1, 1),
+            end_date=date(2025, 12, 31),
+            is_active=False,
+        )
+        AppraisalSubmission.objects.create(
+            faculty=self.faculty,
+            period=earlier_period,
+            status=AppraisalSubmission.Status.APPROVED,
+            total_score=10,
+        )
+        earlier_activity = Activity.objects.create(
+            faculty=self.faculty,
+            category=Activity.Category.PUBLICATION,
+            title="Earlier Year Publication",
+            activity_date=date(2025, 6, 1),
+        )
+
+        # Submit active period and request revision
+        self.client.force_authenticate(self.faculty)
+        res = self.client.post("/api/submissions/submit/", {}, format="json")
+        sub_id = res.data["id"]
+
+        self.client.force_authenticate(self.hod_cs)
+        self.client.post(
+            f"/api/submissions/{sub_id}/review/",
+            {"decision": "REVISION", "comments": "Revise active period."},
+            format="json",
+        )
+
+        # Faculty can edit current period activity
+        self.client.force_authenticate(self.faculty)
+        res = self.client.patch(
+            f"/api/activities/{self.activity.id}/",
+            {"title": "Edited Active Activity"},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200)
+
+        # Faculty CANNOT edit earlier period activity (it is locked by its own approved submission)
+        res = self.client.patch(
+            f"/api/activities/{earlier_activity.id}/",
+            {"title": "Attempted Edit on Earlier Activity"},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 409)
+
+
+class AppraisalScoreSnapshotTests(APITestCase):
+    """
+    Tests covering centralized score calculation, verification/rejection rules,
+    editable appraisal recalculation, immutable score snapshots, preservation of
+    locked submission scores, revision resubmission snapshot history, and API security.
+    """
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.dept = "Computer Science"
+        cls.period = AppraisalPeriod.objects.create(
+            name="2026-2027-Score",
+            start_date=date(2026, 1, 1),
+            end_date=date(2026, 12, 31),
+            is_active=True,
+        )
+        cls.faculty = User.objects.create_user(
+            username="faculty_score",
+            email="faculty_score@example.com",
+            password="StrongPassword123!",
+            role=User.Role.FACULTY,
+            department=cls.dept,
+            employee_code="EMP-SCR-01",
+        )
+        cls.hod = User.objects.create_user(
+            username="hod_score",
+            email="hod_score@example.com",
+            password="StrongPassword123!",
+            role=User.Role.HOD,
+            department=cls.dept,
+            employee_code="EMP-SCR-HOD",
+        )
+        cls.admin = User.objects.create_user(
+            username="admin_score",
+            email="admin_score@example.com",
+            password="StrongPassword123!",
+            role=User.Role.ADMIN,
+            department=cls.dept,
+            employee_code="EMP-SCR-ADM",
+        )
+        rules = {category: {"points_per_item": 5} for category, _ in Activity.Category.choices}
+        rules[Activity.Category.PUBLICATION] = {"points_per_item": 10, "max_points": 25}
+        rules[Activity.Category.PROJECT] = {"points_per_item": 15}
+        cls.policy = AppraisalPolicy.objects.create(
+            period=cls.period,
+            version=1,
+            rules=rules,
+            status=AppraisalPolicy.Status.APPROVED,
+            approved_by=cls.admin,
+            approved_at=timezone.now(),
+        )
+
+    def test_pending_and_rejected_excluded_and_verified_follows_policy_caps(self):
+        Activity.objects.create(
+            faculty=self.faculty,
+            category=Activity.Category.PUBLICATION,
+            title="Pending Paper",
+            activity_date=date(2026, 2, 1),
+            verification_status=Activity.Verification.PENDING,
+        )
+        Activity.objects.create(
+            faculty=self.faculty,
+            category=Activity.Category.PROJECT,
+            title="Rejected Project",
+            activity_date=date(2026, 2, 15),
+            verification_status=Activity.Verification.REJECTED,
+        )
+        for idx in range(3):
+            Activity.objects.create(
+                faculty=self.faculty,
+                category=Activity.Category.PUBLICATION,
+                title=f"Verified Paper {idx + 1}",
+                activity_date=date(2026, 3, 1 + idx),
+                verification_status=Activity.Verification.VERIFIED,
+            )
+
+        self.client.force_authenticate(self.faculty)
+        res = self.client.get("/api/score/")
+        self.assertEqual(res.status_code, 200)
+        # 3 verified publications * 10 = 30, capped at max_points=25; pending & rejected = 0
+        self.assertEqual(res.data["total_score"], "25")
+        pub_row = next(r for r in res.data["breakdown"] if r["category"] == "PUBLICATION")
+        proj_row = next(r for r in res.data["breakdown"] if r["category"] == "PROJECT")
+        self.assertEqual(pub_row["verified_count"], 3)
+        self.assertEqual(pub_row["subtotal"], "25")
+        self.assertEqual(proj_row["verified_count"], 0)
+        self.assertEqual(proj_row["subtotal"], "0")
+
+    def test_activity_changes_recalculate_editable_appraisal_during_revision(self):
+        act1 = Activity.objects.create(
+            faculty=self.faculty,
+            category=Activity.Category.PUBLICATION,
+            title="Verified Pub",
+            activity_date=date(2026, 4, 10),
+            verification_status=Activity.Verification.VERIFIED,
+        )
+        act2 = Activity.objects.create(
+            faculty=self.faculty,
+            category=Activity.Category.PROJECT,
+            title="Pending Project",
+            activity_date=date(2026, 5, 10),
+            verification_status=Activity.Verification.PENDING,
+        )
+
+        # Submit (10.00) -> HOD requests revision
+        self.client.force_authenticate(self.faculty)
+        sub_res = self.client.post("/api/submissions/submit/", {"faculty_statement": "Initial"}, format="json")
+        self.assertEqual(sub_res.status_code, 201)
+        sub_id = sub_res.data["id"]
+
+        self.client.force_authenticate(self.hod)
+        self.client.post(
+            f"/api/submissions/{sub_id}/review/",
+            {"decision": "REVISION", "comments": "Update activities and get project verified."},
+            format="json",
+        )
+
+        # 1. HOD verifies act2 while in REVISION -> submission.total_score becomes 10 + 15 = 25.00
+        self.client.post(
+            f"/api/activities/{act2.id}/verify/",
+            {"verification_status": "VERIFIED"},
+            format="json",
+        )
+        submission = AppraisalSubmission.objects.get(pk=sub_id)
+        self.assertEqual(str(submission.total_score), "25.00")
+
+        # 2. Faculty changes act1 category from PUBLICATION (10) to SEMINAR (5) -> 5 + 15 = 20.00
+        self.client.force_authenticate(self.faculty)
+        patch_res = self.client.patch(
+            f"/api/activities/{act1.id}/",
+            {"category": Activity.Category.SEMINAR},
+            format="json",
+        )
+        self.assertEqual(patch_res.status_code, 200)
+        submission.refresh_from_db()
+        self.assertEqual(str(submission.total_score), "20.00")
+
+        # 3. HOD rejects act2 -> score drops to 5.00
+        self.client.force_authenticate(self.hod)
+        self.client.post(
+            f"/api/activities/{act2.id}/verify/",
+            {"verification_status": "REJECTED"},
+            format="json",
+        )
+        submission.refresh_from_db()
+        self.assertEqual(str(submission.total_score), "5.00")
+
+        # 4. Faculty deletes act1 -> score drops to 0.00
+        self.client.force_authenticate(self.faculty)
+        del_res = self.client.delete(f"/api/activities/{act1.id}/")
+        self.assertEqual(del_res.status_code, 204)
+        submission.refresh_from_db()
+        self.assertEqual(str(submission.total_score), "0.00")
+
+    def test_submitted_score_and_snapshot_preserved_during_locked_review(self):
+        act1 = Activity.objects.create(
+            faculty=self.faculty,
+            category=Activity.Category.PUBLICATION,
+            title="Verified Pub 1",
+            activity_date=date(2026, 6, 1),
+            verification_status=Activity.Verification.VERIFIED,
+        )
+        act2 = Activity.objects.create(
+            faculty=self.faculty,
+            category=Activity.Category.PROJECT,
+            title="Pending Project 2",
+            activity_date=date(2026, 6, 10),
+            verification_status=Activity.Verification.PENDING,
+        )
+
+        self.client.force_authenticate(self.faculty)
+        sub_res = self.client.post("/api/submissions/submit/", {"faculty_statement": "Locked snapshot test"}, format="json")
+        self.assertEqual(sub_res.status_code, 201)
+        sub_id = sub_res.data["id"]
+        self.assertEqual(sub_res.data["total_score"], "10.00")
+        self.assertEqual(sub_res.data["score_snapshot"]["total_score"], "10")
+        self.assertEqual(sub_res.data["score_snapshot"]["verified_activity_ids"], [act1.id])
+        self.assertEqual(len(sub_res.data["snapshots"]), 1)
+
+        # While SUBMITTED (locked), HOD verifies act2 and rejects act1, and moves to UNDER_REVIEW then APPROVED
+        self.client.force_authenticate(self.hod)
+        self.client.post(f"/api/activities/{act2.id}/verify/", {"verification_status": "VERIFIED"}, format="json")
+        self.client.post(f"/api/activities/{act1.id}/verify/", {"verification_status": "REJECTED"}, format="json")
+
+        under_review = self.client.post(
+            f"/api/submissions/{sub_id}/review/",
+            {"decision": "UNDER_REVIEW", "comments": "Checking records"},
+            format="json",
+        )
+        self.assertEqual(under_review.status_code, 200)
+        self.assertEqual(under_review.data["total_score"], "10.00")
+
+        approved = self.client.post(
+            f"/api/submissions/{sub_id}/review/",
+            {"decision": "APPROVED", "comments": "Approved as submitted"},
+            format="json",
+        )
+        self.assertEqual(approved.status_code, 200)
+        self.assertEqual(approved.data["total_score"], "10.00")
+        self.assertEqual(approved.data["score_snapshot"]["total_score"], "10")
+        self.assertEqual(approved.data["score_snapshot"]["verified_activity_ids"], [act1.id])
+
+        # Model-level immutability check on locked submission and snapshot
+        submission = AppraisalSubmission.objects.get(pk=sub_id)
+        submission.total_score = 999
+        with self.assertRaises(ValidationError):
+            submission.save()
+
+        snap = AppraisalSubmissionSnapshot.objects.get(submission=submission, version_number=1)
+        snap.total_score = 999
+        with self.assertRaises(ValidationError):
+            snap.save()
+        with self.assertRaises(ValidationError):
+            snap.delete()
+
+    def test_revision_and_resubmission_generates_new_snapshot_preserving_history(self):
+        act1 = Activity.objects.create(
+            faculty=self.faculty,
+            category=Activity.Category.PUBLICATION,
+            title="Initial Verified Paper",
+            activity_date=date(2026, 3, 15),
+            verification_status=Activity.Verification.VERIFIED,
+        )
+
+        # Submit v1 (score = 10.00)
+        self.client.force_authenticate(self.faculty)
+        res1 = self.client.post("/api/submissions/submit/", {"faculty_statement": "Version 1 statement"}, format="json")
+        self.assertEqual(res1.status_code, 201)
+        sub_id = res1.data["id"]
+        self.assertEqual(res1.data["total_score"], "10.00")
+        self.assertEqual(res1.data["score_snapshot"]["version_number"], 1)
+
+        # HOD requests revision
+        self.client.force_authenticate(self.hod)
+        rev = self.client.post(
+            f"/api/submissions/{sub_id}/review/",
+            {"decision": "REVISION", "comments": "Add your funded project and resubmit."},
+            format="json",
+        )
+        self.assertEqual(rev.status_code, 200)
+        # Snapshot v1 is still preserved during revision
+        self.assertEqual(rev.data["score_snapshot"]["version_number"], 1)
+        self.assertEqual(rev.data["score_snapshot"]["total_score"], "10")
+
+        # Faculty adds project during revision, HOD verifies it (+15 -> 25.00)
+        self.client.force_authenticate(self.faculty)
+        new_act = self.client.post(
+            "/api/activities/",
+            {
+                "category": "PROJECT",
+                "title": "DST Funded Project",
+                "activity_date": "2026-08-10",
+            },
+            format="json",
+        )
+        self.assertEqual(new_act.status_code, 201)
+        act2_id = new_act.data["id"]
+
+        self.client.force_authenticate(self.hod)
+        self.client.post(
+            f"/api/activities/{act2_id}/verify/",
+            {"verification_status": "VERIFIED"},
+            format="json",
+        )
+
+        # Faculty resubmits -> generates Snapshot v2 (25.00) and preserves Snapshot v1 + review history
+        self.client.force_authenticate(self.faculty)
+        res2 = self.client.post(
+            "/api/submissions/submit/",
+            {"faculty_statement": "Version 2 revised statement"},
+            format="json",
+        )
+        self.assertEqual(res2.status_code, 200)
+        self.assertEqual(res2.data["status"], "SUBMITTED")
+        self.assertEqual(res2.data["total_score"], "25.00")
+        self.assertEqual(res2.data["score_snapshot"]["version_number"], 2)
+        self.assertEqual(res2.data["score_snapshot"]["total_score"], "25")
+        self.assertEqual(sorted(res2.data["score_snapshot"]["verified_activity_ids"]), sorted([act1.id, act2_id]))
+
+        snapshots = res2.data["snapshots"]
+        self.assertEqual(len(snapshots), 2)
+        v2_snap = next(s for s in snapshots if s["version_number"] == 2)
+        v1_snap = next(s for s in snapshots if s["version_number"] == 1)
+        self.assertEqual(v1_snap["total_score"], "10.00")
+        self.assertEqual(v1_snap["faculty_statement"], "Version 1 statement")
+        self.assertEqual(v2_snap["total_score"], "25.00")
+        self.assertEqual(v2_snap["faculty_statement"], "Version 2 revised statement")
+        self.assertEqual(len(res2.data["reviews"]), 1)
+        self.assertEqual(res2.data["reviews"][0]["decision"], "REVISION")
+
+    def test_unauthorized_score_modification_prevented(self):
+        # 1. Faculty cannot self-verify an activity on create or update
+        self.client.force_authenticate(self.faculty)
+        act_res = self.client.post(
+            "/api/activities/",
+            {
+                "category": "PUBLICATION",
+                "title": "Unverified Paper",
+                "activity_date": "2026-05-01",
+                "verification_status": "VERIFIED",
+            },
+            format="json",
+        )
+        self.assertEqual(act_res.status_code, 201)
+        self.assertEqual(act_res.data["verification_status"], "PENDING")
+        act_id = act_res.data["id"]
+
+        verify_attempt = self.client.post(
+            f"/api/activities/{act_id}/verify/",
+            {"verification_status": "VERIFIED"},
+            format="json",
+        )
+        self.assertEqual(verify_attempt.status_code, 403)
+
+        # 2. Faculty cannot spoof total_score or score_snapshot during submit
+        sub_res = self.client.post(
+            "/api/submissions/submit/",
+            {
+                "faculty_statement": "Spoof attempt",
+                "total_score": "500.00",
+                "score_snapshot": {"total_score": "500"},
+                "status": "APPROVED",
+            },
+            format="json",
+        )
+        self.assertEqual(sub_res.status_code, 201)
+        self.assertEqual(sub_res.data["total_score"], "0.00")
+        self.assertEqual(sub_res.data["score_snapshot"]["total_score"], "0")
+        self.assertEqual(sub_res.data["status"], "SUBMITTED")
+        sub_id = sub_res.data["id"]
+
+        # 3. Direct PATCH/PUT on /api/submissions/{id}/ is disallowed for all roles
+        for actor in (self.faculty, self.hod, self.admin):
+            self.client.force_authenticate(actor)
+            patch_res = self.client.patch(
+                f"/api/submissions/{sub_id}/",
+                {"total_score": "999.00"},
+                format="json",
+            )
+            self.assertEqual(patch_res.status_code, 405)
+
+        # 4. Reviewer cannot spoof total_score via review action
+        self.client.force_authenticate(self.hod)
+        rev_res = self.client.post(
+            f"/api/submissions/{sub_id}/review/",
+            {"decision": "APPROVED", "comments": "Looks good", "total_score": "999.00"},
+            format="json",
+        )
+        self.assertEqual(rev_res.status_code, 200)
+        self.assertEqual(rev_res.data["total_score"], "0.00")
+
+
 

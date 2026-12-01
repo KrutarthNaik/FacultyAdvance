@@ -36,7 +36,16 @@ from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, Long
 from .models import Activity, EvidenceDocument, AppraisalPeriod, AppraisalSubmission, Review, Notification, AppraisalCriterion, AppraisalPolicy, GoogleSSOLoginTicket, is_activity_locked_for_faculty
 from .serializers import RegisterSerializer, UserSerializer, ActivitySerializer, EvidenceSerializer, PeriodSerializer, SubmissionSerializer, ReviewSerializer, NotificationSerializer, CriterionSerializer, AppraisalPolicySerializer, StrongTokenObtainPairSerializer
 from .permissions import IsReviewerOrAdmin, IsAdminRole, IsActivityOwnerOrAdmin
-from .services import calculate_appraisal, record_audit_event, scan_uploaded_file
+from .services import (
+    calculate_appraisal,
+    get_approved_policy,
+    recalculate_editable_submissions_for_period,
+    recalculate_submission_score,
+    record_audit_event,
+    scan_uploaded_file,
+    submit_or_resubmit_appraisal,
+)
+from django.conf import settings
 from .account_services import (
     reset_user_password,
     send_alert_email,
@@ -51,7 +60,7 @@ logger = logging.getLogger(__name__)
 
 def create_workflow_notification(user, *, message, email_subject=None, email_message=None):
     notification = Notification.objects.create(user=user, message=(message or "")[:300])
-    if user.email and getattr(__import__("django.conf"), "settings").EMAIL_ALERTS_ENABLED:
+    if user.email and getattr(settings, "EMAIL_ALERTS_ENABLED", False):
         send_alert_email(
             user,
             subject=email_subject or "FacultyAdvance workflow update",
@@ -369,7 +378,7 @@ class PrivacyExportView(APIView):
         activities = Activity.objects.filter(faculty=user).prefetch_related("evidence")
         submissions = AppraisalSubmission.objects.filter(faculty=user).select_related(
             "period", "policy"
-        ).prefetch_related("reviews")
+        ).prefetch_related("reviews", "snapshots")
         notifications = Notification.objects.filter(user=user)
         record_audit_event(
             actor=user,
@@ -524,16 +533,6 @@ class ActivityViewSet(viewsets.ModelViewSet):
             email_subject=f"FacultyAdvance activity update: {activity.title}",
             email_message=message,
         )
-        # Keep already-submitted appraisal totals in sync when evidence is verified/rejected.
-        for submission in AppraisalSubmission.objects.filter(
-            faculty=activity.faculty,
-            period__start_date__lte=activity.activity_date,
-            period__end_date__gte=activity.activity_date,
-        ).select_related("period"):
-            submission.total_score = calculate_appraisal(
-                activity.faculty, submission.period, submission.policy
-            )["total_score"]
-            submission.save(update_fields=["total_score", "updated_at"])
         return Response(ActivitySerializer(activity).data)
 
 class EvidenceUploadView(generics.CreateAPIView):
@@ -716,6 +715,7 @@ class AppraisalPolicyViewSet(ModelViewSet):
         policy.approved_by = request.user
         policy.approved_at = timezone.now()
         policy.save()
+        recalculate_editable_submissions_for_period(policy.period)
         record_audit_event(
             actor=request.user,
             event_type="appraisal_policy_approved",
@@ -731,7 +731,7 @@ class SubmissionViewSet(viewsets.ReadOnlyModelViewSet):
     ordering_fields = ["faculty__first_name", "faculty__employee_code", "submitted_at", "total_score", "status"]
     def get_queryset(self):
         user = self.request.user
-        qs = AppraisalSubmission.objects.select_related("faculty", "period").prefetch_related("reviews")
+        qs = AppraisalSubmission.objects.select_related("faculty", "period").prefetch_related("reviews", "snapshots")
         if user.is_superuser or user.role == "ADMIN":
             pass
         elif user.role == "HOD":
@@ -749,32 +749,36 @@ class SubmissionViewSet(viewsets.ReadOnlyModelViewSet):
         period = AppraisalPeriod.objects.filter(is_active=True).first()
         if not period:
             return Response({"detail": "No active appraisal period is configured. Ask an administrator to create one."}, status=400)
-        policy = AppraisalPolicy.objects.filter(
-            period=period, status=AppraisalPolicy.Status.APPROVED
-        ).order_by("-version").first()
+        policy = get_approved_policy(period)
         if policy is None:
             return Response(
                 {"detail": "No approved appraisal policy is configured for the active period. Contact an administrator."},
                 status=400,
             )
-        score = calculate_appraisal(request.user, period, policy)
-        submission, created = AppraisalSubmission.objects.get_or_create(
-            faculty=request.user, period=period,
-            defaults={"total_score": score["total_score"], "faculty_statement": request.data.get("faculty_statement", ""), "policy": policy},
+        submission, created, submitted_ok = submit_or_resubmit_appraisal(
+            faculty=request.user,
+            period=period,
+            policy=policy,
+            faculty_statement=request.data.get("faculty_statement"),
         )
-        if not created:
-            if submission.status not in ["REVISION"]:
-                return Response({"detail": "An appraisal for this period has already been submitted.", "submission": SubmissionSerializer(submission).data}, status=409)
-            submission.total_score = score["total_score"]
-            submission.policy = policy
-            submission.faculty_statement = request.data.get("faculty_statement", submission.faculty_statement)
-            submission.status = "SUBMITTED"
-            submission.save()
+        if not submitted_ok:
+            return Response(
+                {
+                    "detail": "An appraisal for this period has already been submitted.",
+                    "submission": SubmissionSerializer(submission).data,
+                },
+                status=409,
+            )
         record_audit_event(
             actor=request.user,
             event_type="appraisal_submitted",
             instance=submission,
-            details={"period_id": period.pk, "policy_id": policy.pk, "score": score["total_score"]},
+            details={
+                "period_id": period.pk,
+                "policy_id": policy.pk,
+                "score": submission.score_snapshot.get("total_score", str(submission.total_score)),
+                "version_number": submission.score_snapshot.get("version_number", 1),
+            },
         )
         create_workflow_notification(
             request.user,
@@ -792,6 +796,7 @@ class SubmissionViewSet(viewsets.ReadOnlyModelViewSet):
                 email_subject=f"FacultyAdvance appraisal review pending: {period.name}",
                 email_message=f"{request.user.get_full_name() or request.user.username} submitted an appraisal for {period.name}. Please review the submission in the admin workflow.",
             )
+        submission = self.get_queryset().get(pk=submission.pk)
         return Response(SubmissionSerializer(submission).data, status=201 if created else 200)
     @action(detail=True, methods=["post"], permission_classes=[IsReviewerOrAdmin])
     def review(self, request, pk=None):
@@ -802,10 +807,15 @@ class SubmissionViewSet(viewsets.ReadOnlyModelViewSet):
         allowed = ["UNDER_REVIEW", "REVISION", "APPROVED", "REJECTED"]
         if decision not in allowed:
             return Response({"detail": f"decision must be one of {', '.join(allowed)}."}, status=400)
-        comments = request.data.get("comments", "")
+        comments = (request.data.get("comments") or "").strip()
+        if decision == "REVISION" and not comments:
+            return Response({"detail": "Reviewer comments are mandatory when requesting a revision."}, status=400)
         Review.objects.create(submission=submission, reviewer=request.user, decision=decision, comments=comments)
         submission.status = decision
         submission.save(update_fields=["status", "updated_at"])
+        if decision == "REVISION":
+            recalculate_submission_score(submission)
+        submission = self.get_queryset().get(pk=submission.pk)
         record_audit_event(
             actor=request.user,
             event_type="appraisal_reviewed",

@@ -1,6 +1,6 @@
 from django.contrib import admin
 from django.contrib.auth.admin import UserAdmin
-from .models import User, Activity, EvidenceDocument, AppraisalPeriod, AppraisalCriterion, AppraisalSubmission, Review, Notification, AppraisalPolicy, AuditEvent, ActivityRevision, OrcidOAuthState
+from .models import User, Activity, EvidenceDocument, AppraisalPeriod, AppraisalCriterion, AppraisalSubmission, AppraisalSubmissionSnapshot, Review, Notification, AppraisalPolicy, AuditEvent, ActivityRevision, OrcidOAuthState
 from .services import record_audit_event
 
 @admin.register(User)
@@ -72,6 +72,23 @@ class SubmissionAdmin(admin.ModelAdmin):
     list_display = ("faculty", "period", "status", "total_score", "submitted_at")
     list_filter = ("status", "period", "faculty__department")
     search_fields = ("faculty__username", "faculty__employee_code")
+    readonly_fields = ("total_score", "score_snapshot", "submitted_at", "updated_at")
+
+
+@admin.register(AppraisalSubmissionSnapshot)
+class SubmissionSnapshotAdmin(admin.ModelAdmin):
+    list_display = ("submission", "version_number", "total_score", "submitted_by", "created_at")
+    list_filter = ("created_at",)
+    readonly_fields = ("submission", "version_number", "policy", "total_score", "score_snapshot", "faculty_statement", "submitted_by", "created_at")
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
 
 admin.site.register(Review)
 admin.site.register(Notification)
