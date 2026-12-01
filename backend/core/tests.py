@@ -2130,4 +2130,267 @@ class AppraisalScoreSnapshotTests(APITestCase):
         self.assertEqual(rev_res.data["total_score"], "0.00")
 
 
+class SingleActiveAppraisalPeriodTests(APITestCase):
+    """
+    Tests for single-active-appraisal-period enforcement:
+    - Activating a new period safely deactivates the previous period while preserving history
+    - Attempting multiple active periods (API/model auto-deactivation + DB UniqueConstraint)
+    - Validating start/end dates and preventing overlapping periods
+    - Submissions with no active period
+    - Submissions with an active period & preventing submissions outside the active period
+    """
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.admin = User.objects.create_user(
+            username="period_admin",
+            email="period_admin@example.com",
+            password="StrongPassword123!",
+            role=User.Role.ADMIN,
+            department="Computer Science",
+            employee_code="EMP-PRD-ADM",
+        )
+        cls.hod = User.objects.create_user(
+            username="period_hod",
+            email="period_hod@example.com",
+            password="StrongPassword123!",
+            role=User.Role.HOD,
+            department="Computer Science",
+            employee_code="EMP-PRD-HOD",
+        )
+        cls.faculty = User.objects.create_user(
+            username="period_faculty",
+            email="period_faculty@example.com",
+            password="StrongPassword123!",
+            role=User.Role.FACULTY,
+            department="Computer Science",
+            employee_code="EMP-PRD-FAC",
+        )
+        cls.rules = {category: {"points_per_item": 10} for category, _ in Activity.Category.choices}
+
+    def _approve_policy(self, period):
+        return AppraisalPolicy.objects.create(
+            period=period,
+            version=1,
+            rules=self.rules,
+            status=AppraisalPolicy.Status.APPROVED,
+            approved_by=self.admin,
+            approved_at=timezone.now(),
+        )
+
+    def test_activating_new_period_deactivates_existing_period_and_preserves_history(self):
+        period_1 = AppraisalPeriod.objects.create(
+            name="AY 2025-2026",
+            start_date=date(2025, 4, 1),
+            end_date=date(2026, 3, 31),
+            is_active=True,
+        )
+        policy_1 = self._approve_policy(period_1)
+        Activity.objects.create(
+            faculty=self.faculty,
+            category=Activity.Category.PUBLICATION,
+            title="2025 Verified Paper",
+            activity_date=date(2025, 9, 10),
+            verification_status=Activity.Verification.VERIFIED,
+        )
+        self.client.force_authenticate(self.faculty)
+        sub_1_res = self.client.post("/api/submissions/submit/", {"faculty_statement": "AY 2025-26"}, format="json")
+        self.assertEqual(sub_1_res.status_code, 201)
+
+        # Admin creates an inactive period, then activates it via API
+        self.client.force_authenticate(self.admin)
+        create_res = self.client.post(
+            "/api/periods/",
+            {
+                "name": "AY 2026-2027",
+                "start_date": "2026-04-01",
+                "end_date": "2027-03-31",
+                "is_active": False,
+            },
+            format="json",
+        )
+        self.assertEqual(create_res.status_code, 201)
+        period_2_id = create_res.data["id"]
+
+        activate_res = self.client.post(f"/api/periods/{period_2_id}/activate/", format="json")
+        self.assertEqual(activate_res.status_code, 200)
+        self.assertTrue(activate_res.data["is_active"])
+
+        period_1.refresh_from_db()
+        period_2 = AppraisalPeriod.objects.get(pk=period_2_id)
+        self.assertFalse(period_1.is_active)
+        self.assertTrue(period_2.is_active)
+        self.assertEqual(AppraisalPeriod.objects.filter(is_active=True).count(), 1)
+
+        # Historical period, policy, and submission remain intact; period deletion is disallowed
+        self.assertTrue(AppraisalPolicy.objects.filter(pk=policy_1.pk).exists())
+        self.assertTrue(AppraisalSubmission.objects.filter(period=period_1, faculty=self.faculty).exists())
+        del_res = self.client.delete(f"/api/periods/{period_1.pk}/")
+        self.assertEqual(del_res.status_code, 405)
+
+    def test_attempting_multiple_active_periods_is_prevented_at_api_and_database_levels(self):
+        from django.db import IntegrityError
+
+        p1 = AppraisalPeriod.objects.create(
+            name="Period One",
+            start_date=date(2025, 1, 1),
+            end_date=date(2025, 12, 31),
+            is_active=True,
+        )
+
+        # Non-admins cannot create or activate periods
+        for user in (self.faculty, self.hod):
+            self.client.force_authenticate(user)
+            res = self.client.post(
+                "/api/periods/",
+                {"name": "Unauthorized", "start_date": "2026-01-01", "end_date": "2026-12-31", "is_active": True},
+                format="json",
+            )
+            self.assertEqual(res.status_code, 403)
+
+        # Creating a second period with is_active=True via API deactivates p1 so only one is active
+        self.client.force_authenticate(self.admin)
+        res = self.client.post(
+            "/api/periods/",
+            {"name": "Period Two", "start_date": "2026-01-01", "end_date": "2026-12-31", "is_active": True},
+            format="json",
+        )
+        self.assertEqual(res.status_code, 201)
+        p1.refresh_from_db()
+        self.assertFalse(p1.is_active)
+        self.assertEqual(AppraisalPeriod.objects.filter(is_active=True).count(), 1)
+
+        # Attempting to bypass save() via bulk QuerySet.update to set multiple active periods hits DB UniqueConstraint
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            AppraisalPeriod.objects.filter(pk__in=[p1.pk, res.data["id"]]).update(is_active=True)
+
+        self.assertEqual(AppraisalPeriod.objects.filter(is_active=True).count(), 1)
+
+    def test_invalid_dates_and_overlapping_periods_rejected_without_disrupting_active_period(self):
+        from django.db import IntegrityError
+
+        active = AppraisalPeriod.objects.create(
+            name="Active 2026",
+            start_date=date(2026, 1, 1),
+            end_date=date(2026, 12, 31),
+            is_active=True,
+        )
+        self.client.force_authenticate(self.admin)
+
+        # 1. end_date before start_date
+        bad_order = self.client.post(
+            "/api/periods/",
+            {"name": "Reversed Dates", "start_date": "2027-12-31", "end_date": "2027-01-01", "is_active": True},
+            format="json",
+        )
+        self.assertEqual(bad_order.status_code, 400)
+        self.assertIn("end_date", bad_order.data)
+
+        # 2. end_date equal to start_date
+        same_day = self.client.post(
+            "/api/periods/",
+            {"name": "Zero Length", "start_date": "2027-05-01", "end_date": "2027-05-01", "is_active": True},
+            format="json",
+        )
+        self.assertEqual(same_day.status_code, 400)
+
+        # 3. Overlapping date range with existing period (attempting with is_active=True)
+        overlap = self.client.post(
+            "/api/periods/",
+            {"name": "Overlapping 2026", "start_date": "2026-06-01", "end_date": "2027-05-31", "is_active": True},
+            format="json",
+        )
+        self.assertEqual(overlap.status_code, 400)
+
+        # Existing active period remains active and untouched after failed attempts
+        active.refresh_from_db()
+        self.assertTrue(active.is_active)
+
+        # 4. DB CheckConstraint rejects direct QuerySet.update with end_date <= start_date
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            AppraisalPeriod.objects.filter(pk=active.pk).update(end_date=date(2025, 1, 1))
+
+    def test_submissions_rejected_when_no_active_period_exists(self):
+        inactive = AppraisalPeriod.objects.create(
+            name="Inactive 2026",
+            start_date=date(2026, 1, 1),
+            end_date=date(2026, 12, 31),
+            is_active=False,
+        )
+        self._approve_policy(inactive)
+
+        self.client.force_authenticate(self.faculty)
+        res = self.client.post("/api/submissions/submit/", {"faculty_statement": "Should fail"}, format="json")
+        self.assertEqual(res.status_code, 400)
+        self.assertIn("No active appraisal period", res.data["detail"])
+        self.assertEqual(AppraisalSubmission.objects.count(), 0)
+
+    def test_submissions_with_active_period_and_prevention_outside_active_period(self):
+        old_period = AppraisalPeriod.objects.create(
+            name="Closed 2025",
+            start_date=date(2025, 1, 1),
+            end_date=date(2025, 12, 31),
+            is_active=False,
+        )
+        old_policy = self._approve_policy(old_period)
+
+        active_period = AppraisalPeriod.objects.create(
+            name="Active 2026",
+            start_date=date(2026, 1, 1),
+            end_date=date(2026, 12, 31),
+            is_active=True,
+        )
+        self._approve_policy(active_period)
+
+        # Verified activities in 2025 (10 pts) and 2026 (20 pts)
+        Activity.objects.create(
+            faculty=self.faculty,
+            category=Activity.Category.PUBLICATION,
+            title="2025 Paper",
+            activity_date=date(2025, 5, 1),
+            verification_status=Activity.Verification.VERIFIED,
+        )
+        for idx in range(2):
+            Activity.objects.create(
+                faculty=self.faculty,
+                category=Activity.Category.PUBLICATION,
+                title=f"2026 Paper {idx + 1}",
+                activity_date=date(2026, 5, 1 + idx),
+                verification_status=Activity.Verification.VERIFIED,
+            )
+
+        self.client.force_authenticate(self.faculty)
+
+        # Explicitly attempting to submit against the inactive 2025 period is rejected
+        wrong_period_res = self.client.post(
+            "/api/submissions/submit/",
+            {"period": old_period.pk, "faculty_statement": "Trying closed period"},
+            format="json",
+        )
+        self.assertEqual(wrong_period_res.status_code, 400)
+        self.assertIn("currently active appraisal period", wrong_period_res.data["detail"])
+
+        # Service-level attempt to submit against inactive period also raises ValidationError
+        from .services import submit_or_resubmit_appraisal
+        with self.assertRaises(ValidationError):
+            submit_or_resubmit_appraisal(
+                faculty=self.faculty,
+                period=old_period,
+                policy=old_policy,
+                faculty_statement="Direct service call",
+            )
+
+        # Submitting deterministically selects active_period and scores only 2026 verified activities (20.00)
+        ok_res = self.client.post(
+            "/api/submissions/submit/",
+            {"faculty_statement": "Active period submission"},
+            format="json",
+        )
+        self.assertEqual(ok_res.status_code, 201)
+        self.assertEqual(ok_res.data["period"], active_period.pk)
+        self.assertEqual(ok_res.data["period_name"], "Active 2026")
+        self.assertEqual(ok_res.data["total_score"], "20.00")
+
+
+
 

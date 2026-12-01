@@ -69,7 +69,67 @@ class AppraisalPeriod(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
-        ordering = ["-start_date"]
+        ordering = ["-start_date", "-id"]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(end_date__gt=models.F("start_date")),
+                name="appraisal_period_end_after_start",
+            ),
+            models.UniqueConstraint(
+                fields=["is_active"],
+                condition=models.Q(is_active=True),
+                name="unique_active_appraisal_period",
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        if self.start_date and self.end_date:
+            if self.end_date <= self.start_date:
+                raise ValidationError(
+                    {"end_date": "End date must be after start date."}
+                )
+            overlapping = (
+                type(self)
+                .objects.exclude(pk=self.pk)
+                .filter(
+                    start_date__lte=self.end_date,
+                    end_date__gte=self.start_date,
+                )
+                .order_by("-start_date", "-id")
+            )
+            if overlapping.exists():
+                conflict = overlapping.first()
+                raise ValidationError(
+                    {
+                        "start_date": (
+                            f'Appraisal period overlaps with existing period "{conflict.name}" '
+                            f"({conflict.start_date} to {conflict.end_date})."
+                        )
+                    }
+                )
+
+    def validate_constraints(self, exclude=None):
+        super_exclude = set(exclude or ())
+        if self.is_active:
+            super_exclude.add("is_active")
+        super().validate_constraints(exclude=super_exclude)
+
+    def save(self, *args, **kwargs):
+        from django.db import transaction
+
+        with transaction.atomic():
+            self.full_clean()
+            if self.is_active:
+                type(self).objects.exclude(pk=self.pk).filter(is_active=True).update(
+                    is_active=False
+                )
+            super().save(*args, **kwargs)
+
+    def activate(self):
+        self.is_active = True
+        self.save()
+        return self
 
     def __str__(self):
         return self.name
@@ -189,10 +249,14 @@ class Activity(models.Model):
         """Returns the AppraisalPeriod covering this activity's date, or None."""
         if not self.activity_date:
             return None
-        return AppraisalPeriod.objects.filter(
-            start_date__lte=self.activity_date,
-            end_date__gte=self.activity_date,
-        ).first()
+        return (
+            AppraisalPeriod.objects.filter(
+                start_date__lte=self.activity_date,
+                end_date__gte=self.activity_date,
+            )
+            .order_by("-start_date", "-id")
+            .first()
+        )
 
     def get_submission(self):
         """Returns the AppraisalSubmission associated with this activity's faculty and period, or None."""

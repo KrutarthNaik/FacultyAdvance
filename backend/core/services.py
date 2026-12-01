@@ -8,6 +8,7 @@ import tempfile
 from decimal import Decimal
 
 from django.conf import settings
+from django.core.exceptions import ValidationError
 from django.core.serializers.json import DjangoJSONEncoder
 from django.db import connection, transaction
 from django.utils import timezone
@@ -15,6 +16,7 @@ from django.utils import timezone
 from .models import (
     Activity,
     ActivityRevision,
+    AppraisalPeriod,
     AppraisalPolicy,
     AppraisalSubmission,
     AppraisalSubmissionSnapshot,
@@ -114,6 +116,20 @@ def scan_uploaded_file(file_obj):
         raise RuntimeError("ClamAV scan reported an error.")
 
     raise RuntimeError(f"Unsupported malware scanner configuration: {scanner}")
+
+
+def get_active_appraisal_period():
+    """Deterministically returns the single active AppraisalPeriod, or None."""
+    active_periods = list(
+        AppraisalPeriod.objects.filter(is_active=True).order_by("-start_date", "-id")[:2]
+    )
+    if not active_periods:
+        return None
+    if len(active_periods) > 1:
+        raise ValidationError(
+            "Multiple active appraisal periods detected; contact an administrator."
+        )
+    return active_periods[0]
 
 
 def get_approved_policy(period):
@@ -272,6 +288,19 @@ def submit_or_resubmit_appraisal(*, faculty, period, policy, faculty_statement=N
     Returns (submission, created, submitted_ok).
     """
     from django.db.models import Max
+
+    if period is None or not period.is_active:
+        raise ValidationError(
+            "Submissions are only allowed for the currently active appraisal period."
+        )
+    if (
+        policy is None
+        or policy.period_id != period.pk
+        or policy.status != AppraisalPolicy.Status.APPROVED
+    ):
+        raise ValidationError(
+            "An approved appraisal policy for the active period is required."
+        )
 
     submission = (
         AppraisalSubmission.objects.select_for_update()

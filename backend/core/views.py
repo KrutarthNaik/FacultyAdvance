@@ -38,6 +38,7 @@ from .serializers import RegisterSerializer, UserSerializer, ActivitySerializer,
 from .permissions import IsReviewerOrAdmin, IsAdminRole, IsActivityOwnerOrAdmin
 from .services import (
     calculate_appraisal,
+    get_active_appraisal_period,
     get_approved_policy,
     recalculate_editable_submissions_for_period,
     recalculate_submission_score,
@@ -673,9 +674,52 @@ class EvidenceDownloadView(APIView):
             content_type=content_type,
         )
 
-class PeriodListView(generics.ListAPIView):
+class PeriodViewSet(ModelViewSet):
     serializer_class = PeriodSerializer
-    queryset = AppraisalPeriod.objects.all()
+    queryset = AppraisalPeriod.objects.all().order_by("-start_date", "-id")
+    http_method_names = ["get", "post", "patch", "put", "head", "options"]
+
+    def get_permissions(self):
+        if self.action in ["list", "retrieve"]:
+            return [IsAuthenticated()]
+        return [IsAdminRole()]
+
+    def perform_create(self, serializer):
+        period = serializer.save()
+        record_audit_event(
+            actor=self.request.user,
+            event_type="appraisal_period_created",
+            instance=period,
+            details={"is_active": period.is_active},
+        )
+
+    def perform_update(self, serializer):
+        period = serializer.save()
+        record_audit_event(
+            actor=self.request.user,
+            event_type="appraisal_period_updated",
+            instance=period,
+            details={"is_active": period.is_active},
+        )
+
+    @action(detail=True, methods=["post"], permission_classes=[IsAdminRole])
+    def activate(self, request, pk=None):
+        period = self.get_object()
+        try:
+            period.activate()
+        except DjangoValidationError as error:
+            detail = error.message_dict if hasattr(error, "message_dict") else error.messages
+            return Response({"detail": detail}, status=status.HTTP_400_BAD_REQUEST)
+        record_audit_event(
+            actor=request.user,
+            event_type="appraisal_period_activated",
+            instance=period,
+            details={"is_active": True},
+        )
+        return Response(self.get_serializer(period).data)
+
+
+PeriodListView = PeriodViewSet
 
 class CriterionViewSet(viewsets.ReadOnlyModelViewSet):
     queryset = AppraisalCriterion.objects.all()
@@ -746,9 +790,30 @@ class SubmissionViewSet(viewsets.ReadOnlyModelViewSet):
     def submit_appraisal(self, request):
         if request.user.role != "FACULTY":
             return Response({"detail": "Only faculty members can submit an appraisal."}, status=403)
-        period = AppraisalPeriod.objects.filter(is_active=True).first()
+        try:
+            period = get_active_appraisal_period()
+        except DjangoValidationError as error:
+            return Response({"detail": error.messages[0]}, status=409)
         if not period:
             return Response({"detail": "No active appraisal period is configured. Ask an administrator to create one."}, status=400)
+        requested_period = (
+            request.data.get("period")
+            if "period" in request.data
+            else request.data.get("period_id")
+        )
+        if requested_period is not None:
+            try:
+                requested_period_id = int(requested_period)
+            except (TypeError, ValueError):
+                return Response(
+                    {"detail": "Invalid appraisal period identifier."},
+                    status=400,
+                )
+            if requested_period_id != period.pk:
+                return Response(
+                    {"detail": "Submissions are only allowed for the currently active appraisal period."},
+                    status=400,
+                )
         policy = get_approved_policy(period)
         if policy is None:
             return Response(
@@ -827,7 +892,7 @@ class SubmissionViewSet(viewsets.ReadOnlyModelViewSet):
 
 class ScoreView(APIView):
     def get(self, request):
-        period = AppraisalPeriod.objects.filter(is_active=True).first()
+        period = get_active_appraisal_period()
         return Response(calculate_appraisal(request.user, period))
 
 class AuditIntegrityView(APIView):
@@ -843,7 +908,7 @@ class DashboardView(APIView):
         if user.role == "FACULTY" and not user.is_superuser:
             activities = Activity.objects.filter(faculty=user)
             submissions = AppraisalSubmission.objects.filter(faculty=user)
-            period = AppraisalPeriod.objects.filter(is_active=True).first()
+            period = get_active_appraisal_period()
             score = calculate_appraisal(user, period)
             data = {"role": user.role, "activity_count": activities.count(), "verified_activities": activities.filter(verification_status="VERIFIED").count(), "publication_count": activities.filter(category="PUBLICATION").count(), "project_count": activities.filter(category="PROJECT").count(), "submission_count": submissions.count(), "latest_submission": SubmissionSerializer(submissions.first()).data if submissions.exists() else None, "score": score}
         else:

@@ -103,9 +103,37 @@ class ActivitySerializer(serializers.ModelSerializer):
         read_only_fields = ["faculty", "verification_status", "reviewer_note", "source", "is_locked", "created_at"]
 
 class PeriodSerializer(serializers.ModelSerializer):
+    is_active = serializers.BooleanField(required=False, default=False)
+
     class Meta:
         model = AppraisalPeriod
-        fields = "__all__"
+        fields = ["id", "name", "start_date", "end_date", "is_active", "created_at"]
+        read_only_fields = ["id", "created_at"]
+
+    def validate(self, attrs):
+        start_date = attrs.get("start_date", getattr(self.instance, "start_date", None))
+        end_date = attrs.get("end_date", getattr(self.instance, "end_date", None))
+        if start_date and end_date and end_date <= start_date:
+            raise serializers.ValidationError(
+                {"end_date": "End date must be after start date."}
+            )
+        return attrs
+
+    def create(self, validated_data):
+        try:
+            return super().create(validated_data)
+        except DjangoValidationError as error:
+            raise serializers.ValidationError(
+                error.message_dict if hasattr(error, "message_dict") else error.messages
+            ) from error
+
+    def update(self, instance, validated_data):
+        try:
+            return super().update(instance, validated_data)
+        except DjangoValidationError as error:
+            raise serializers.ValidationError(
+                error.message_dict if hasattr(error, "message_dict") else error.messages
+            ) from error
 
 class CriterionSerializer(serializers.ModelSerializer):
     category_label = serializers.CharField(source="get_category_display", read_only=True)

@@ -36,6 +36,18 @@ class PeriodAdmin(admin.ModelAdmin):
     list_display = ("name", "start_date", "end_date", "is_active")
     list_filter = ("is_active",)
 
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    def save_model(self, request, obj, form, change):
+        super().save_model(request, obj, form, change)
+        record_audit_event(
+            actor=request.user,
+            event_type="appraisal_period_updated" if change else "appraisal_period_created",
+            instance=obj,
+            details={"is_active": obj.is_active},
+        )
+
 @admin.register(AppraisalCriterion)
 class CriterionAdmin(admin.ModelAdmin):
     list_display = ("category", "points_per_item", "is_enabled")
