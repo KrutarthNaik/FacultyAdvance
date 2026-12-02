@@ -1,12 +1,13 @@
 # Implementation Status — FacultyAdvance
 
 ## Features Implemented
+- **Backend Root URL (`/`) Status & Routing Fix:**
+  - Added public `BackendRootView` at `""` (`/`) in `backend/config/urls.py` sharing database-connectivity verification (`_database_is_available()`) with `HealthCheckView`.
+  - Returns `200 OK` (`503 Service Unavailable` if DB is unreachable) with `application`, `service`, `status`, and available endpoint paths (`/api/`, `/api/health/`, `/django-admin/`) without exposing secrets or environment details, while preserving `/django-admin/` and `/api/`.
 - **Single Active Appraisal Period Enforcement:**
   - Enforced at both the application layer (`AppraisalPeriod.clean()`, `AppraisalPeriod.save()`, `AppraisalPeriod.activate()`) and the database layer (`UniqueConstraint` on `is_active=True` and `CheckConstraint` enforcing `end_date > start_date`) that at most one `AppraisalPeriod` can be active simultaneously.
-  - Validated `start_date < end_date` and prevented overlapping period date ranges before deactivating any previously active period, ensuring failed validations never disrupt the currently active period.
-  - Atomically deactivated the existing active period whenever a valid new period is created/updated with `is_active=True` or activated via `POST /api/periods/{id}/activate/`, preserving all historical appraisal periods, policies, and submissions (`DELETE` disabled on `PeriodViewSet` and `PeriodAdmin`).
-  - Added admin-protected period management endpoints on `PeriodViewSet` (`POST /api/periods/`, `PATCH`/`PUT /api/periods/{id}/`, `POST /api/periods/{id}/activate/` with audit logging) while keeping `GET /api/periods/` accessible to all authenticated users.
-  - Centralized deterministic period selection in `get_active_appraisal_period()` (`order_by("-start_date", "-id")`) and `Activity.get_appraisal_period()`, and prevented submissions outside the active period (`POST /api/submissions/submit/` and `submit_or_resubmit_appraisal` reject inactive or mismatched periods).
+  - Validated `start_date < end_date` and prevented overlapping period date ranges before deactivating any previously active period; disabled period deletion to preserve historical periods and submissions.
+  - Centralized deterministic period selection (`get_active_appraisal_period()`) and rejected submissions targeting inactive or mismatched periods.
 - **Appraisal Score Recalculation & Immutable Score Snapshots:**
   - Centralized appraisal score calculation, editable-appraisal recalculation, snapshot construction, and submission/resubmission persistence in `backend/core/services.py`; excluded `PENDING` and `REJECTED` activities; preserved locked submission scores/snapshots; versioned snapshots across revisions.
 - **Controlled Appraisal Revision and Resubmission Workflow:**
@@ -19,38 +20,22 @@
   - Read-only `department` on self-service profile APIs (`/api/auth/me/`) for non-admins; admin-only updates via `/api/users/{id}/` with audit logging.
 
 ## Files Modified
-- `backend/core/models.py`: Added `end_date > start_date` `CheckConstraint`, partial `UniqueConstraint` on `is_active=True`, overlap/date validation in `clean()`, safe atomic deactivation in `save()` / `activate()`, and deterministic ordering on `AppraisalPeriod` and `Activity.get_appraisal_period()`.
-- `backend/core/services.py`: Added `get_active_appraisal_period()` and enforced active-period / matching-policy validation in `submit_or_resubmit_appraisal()`.
-- `backend/core/serializers.py`: Updated `PeriodSerializer` with explicit `start_date`/`end_date` validation and `DjangoValidationError` normalization.
-- `backend/core/views.py`: Added `PeriodViewSet` (with admin-only create/update/`activate` and no delete), and updated `SubmissionViewSet.submit_appraisal`, `ScoreView`, and `DashboardView` to use `get_active_appraisal_period()` and reject inactive-period submissions.
-- `backend/core/urls.py`: Registered `PeriodViewSet` under `/api/periods/`.
-- `backend/core/admin.py`: Disabled deletion and added audit logging on `PeriodAdmin`.
-- `backend/core/migrations/0009_alter_appraisalperiod_options_and_more.py`: Added safe `RunPython` normalization of any duplicate active periods followed by `appraisal_period_end_after_start` and `unique_active_appraisal_period` constraints.
-- `backend/core/tests.py`: Added `SingleActiveAppraisalPeriodTests`.
+- `backend/config/urls.py`: Registered `BackendRootView` at `""` (`/`) alongside `django-admin/` and `api/`.
+- `backend/core/views.py`: Added `_database_is_available()` and `BackendRootView`, shared with `HealthCheckView`.
+- `backend/core/tests.py`: Added `BackendRootRoutingTests` verifying `/`, DB-unavailable `503` behavior, `/django-admin/`, `/api/health/`, and `/api/`.
 - `IMPLEMENTATION_STATUS.md`: Updated implementation status.
 
 ## Database Migrations
-- `core/migrations/0009_alter_appraisalperiod_options_and_more.py`:
-  - Safely normalizes any pre-existing multiple `is_active=True` rows (keeping only the latest period active without deleting records).
-  - Updates `AppraisalPeriod` ordering to `["-start_date", "-id"]`.
-  - Adds `CheckConstraint` `appraisal_period_end_after_start` (`end_date > start_date`).
-  - Adds partial `UniqueConstraint` `unique_active_appraisal_period` (`fields=("is_active",)`, `condition=Q(is_active=True)`).
-- `core/migrations/0008_appraisalsubmission_score_snapshot_and_more.py`:
-  - Adds `AppraisalSubmission.score_snapshot` and `AppraisalSubmissionSnapshot`.
+- None required for the root routing fix (`0008` and `0009` from earlier tasks remain applied).
 
 ## Tests Performed
-- **Django System & Migration Checks:**
-  - `python manage.py check` — 0 issues.
-  - `python manage.py makemigrations --check --dry-run` — No changes detected.
-- **Single Active Appraisal Period Test Suite:**
-  - `python manage.py test core.tests.SingleActiveAppraisalPeriodTests` — 5/5 passed (`4.764s`):
-    - `test_activating_new_period_deactivates_existing_period_and_preserves_history`: PASS
-    - `test_attempting_multiple_active_periods_is_prevented_at_api_and_database_levels`: PASS
-    - `test_invalid_dates_and_overlapping_periods_rejected_without_disrupting_active_period`: PASS
-    - `test_submissions_rejected_when_no_active_period_exists`: PASS
-    - `test_submissions_with_active_period_and_prevention_outside_active_period`: PASS
-- **Regression Test Suites:**
-  - `python manage.py test core.tests.DatabaseMigrationTests core.tests.NotificationWorkflowTests core.tests.PolicyApiTests core.tests.AppraisalScoreSnapshotTests core.tests.AppraisalSubmissionLockingTests core.tests.AppraisalRevisionWorkflowTests` — 37/37 passed (`174.070s`).
+- **Django System Check:** `python manage.py check` — 0 issues.
+- **Root Routing & Health Check Suites:** `python manage.py test core.tests.BackendRootRoutingTests core.tests.NotificationWorkflowTests` — 11/11 passed (`47.669s`).
+- **Live Endpoint Verification:**
+  - `http://127.0.0.1:8000/` -> `HTTP 200` (`{"application":"FacultyAdvance","service":"backend","status":"ok","endpoints":{"api":"/api/","health":"/api/health/","admin":"/django-admin/"}}`)
+  - `http://127.0.0.1:8000/django-admin/` -> `HTTP 302` -> `/django-admin/login/` (`HTTP 200`, Django Admin login page)
+  - `http://127.0.0.1:8000/api/` -> `HTTP 401` unauthenticated (`{"detail":"Authentication credentials were not provided."}`) / `HTTP 200` DRF API root when authenticated
+  - `http://localhost:5173/` -> `HTTP 200` (FacultyAdvance Vite React SPA)
 
 ## Known Limitations
 - Git CLI executable is not installed on the system PATH in this Windows environment (`CommandNotFoundException: git`), preventing automated execution of `git commit` and `git push`.

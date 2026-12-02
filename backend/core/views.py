@@ -70,20 +70,47 @@ def create_workflow_notification(user, *, message, email_subject=None, email_mes
     return notification
 
 
+def _database_is_available():
+    try:
+        connection.ensure_connection()
+    except DatabaseError:
+        return False
+    return True
+
+
 class HealthCheckView(APIView):
     permission_classes = [AllowAny]
     authentication_classes = []
     throttle_classes = []
 
     def get(self, request):
-        try:
-            connection.ensure_connection()
-        except DatabaseError:
+        if not _database_is_available():
             return Response(
                 {"status": "unavailable"},
                 status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
         return Response({"status": "ok"})
+
+
+class BackendRootView(APIView):
+    permission_classes = [AllowAny]
+    authentication_classes = []
+
+    def get(self, request):
+        db_ok = _database_is_available()
+        return Response(
+            {
+                "application": "FacultyAdvance",
+                "service": "backend",
+                "status": "ok" if db_ok else "unavailable",
+                "endpoints": {
+                    "api": "/api/",
+                    "health": "/api/health/",
+                    "admin": "/django-admin/",
+                },
+            },
+            status=status.HTTP_200_OK if db_ok else status.HTTP_503_SERVICE_UNAVAILABLE,
+        )
 
 
 class GoogleSSOStartView(APIView):

@@ -2392,5 +2392,65 @@ class SingleActiveAppraisalPeriodTests(APITestCase):
         self.assertEqual(ok_res.data["total_score"], "20.00")
 
 
+class BackendRootRoutingTests(APITestCase):
+    """Tests for the root backend status endpoint and preserved top-level routes."""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.user = User.objects.create_user(
+            username="routing_user",
+            email="routing_user@example.com",
+            password="StrongPassword123!",
+            role=User.Role.FACULTY,
+            department="Computer Science",
+            employee_code="EMP-RTE-01",
+        )
+
+    def test_root_url_returns_public_backend_status_without_sensitive_data(self):
+        res = self.client.get("/")
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(
+            res.data,
+            {
+                "application": "FacultyAdvance",
+                "service": "backend",
+                "status": "ok",
+                "endpoints": {
+                    "api": "/api/",
+                    "health": "/api/health/",
+                    "admin": "/django-admin/",
+                },
+            },
+        )
+        serialized = str(res.data).lower()
+        for sensitive_key in ("secret", "password", "database_url", "sqlite"):
+            self.assertNotIn(sensitive_key, serialized)
+
+    def test_root_url_reports_unavailable_on_database_error(self):
+        with patch("core.views.connection.ensure_connection", side_effect=DatabaseError("db down")):
+            res = self.client.get("/")
+        self.assertEqual(res.status_code, 503)
+        self.assertEqual(res.data["status"], "unavailable")
+
+    def test_django_admin_and_api_routes_remain_intact(self):
+        admin_res = self.client.get("/django-admin/", follow=True)
+        self.assertEqual(admin_res.status_code, 200)
+        self.assertContains(admin_res, "Django administration")
+
+        health_res = self.client.get("/api/health/")
+        self.assertEqual(health_res.status_code, 200)
+        self.assertEqual(health_res.data, {"status": "ok"})
+
+        unauth_api_res = self.client.get("/api/")
+        self.assertEqual(unauth_api_res.status_code, 401)
+
+        self.client.force_authenticate(self.user)
+        auth_api_res = self.client.get("/api/")
+        self.assertEqual(auth_api_res.status_code, 200)
+        self.assertIn("activities", auth_api_res.data)
+        self.assertIn("submissions", auth_api_res.data)
+
+
+
 
 
