@@ -1,12 +1,15 @@
 # Implementation Status — FacultyAdvance
 
 ## Features Implemented
+- **Faculty Activity Editing & Deletion (Frontend):**
+  - Connected existing backend `PATCH /api/activities/{id}/`, `DELETE /api/activities/{id}/`, and `POST /api/activities/{id}/evidence/` APIs to the faculty `Activities` interface in `frontend/src/App.jsx`.
+  - Reused the single `activity-form` component for both creation and editing, prepopulating saved fields (`category`, `activity_date`, `title`, `authors`, `journal_or_venue`, `doi`, `organizer`, `role_or_level`, `description`) and displaying current attached evidence metadata.
+  - Added an accessible confirmation modal dialog (`role="dialog"`) before deleting eligible activities, refreshing the activity list and lock state after create, update, and delete operations.
+  - Added status-aware row actions (`Edit` and `Delete` for editable records; `Locked` badge with actions withheld for locked appraisal records), reviewer note display, `REVISION` status banner, and inline + banner API validation/conflict error handling.
 - **Faculty Profile Management Interface & Self-Service Validation:**
-  - Upgraded the React `Profile` view (`frontend/src/App.jsx`) to display and edit all permitted personal, contact, and scholarly fields (`first_name`, `last_name`, `email`, `phone`, `orcid_id`, `google_scholar_url`) while displaying institution-managed fields (`username`, `role`, `employee_code`, `department`, `designation`) in a dedicated read-only panel.
-  - Added automatic reload on mount, post-save reload from `GET /api/auth/me/`, manual **Reload profile** and **Reset changes** actions, structured success feedback (including email re-verification notice when email changes), and both top-level alert and per-field inline validation errors.
-  - Hardened `UserSerializer` and `MeView` (`backend/core/serializers.py`, `backend/core/views.py`) with `self_service` read-only enforcement, read-only `email_verified` status exposure, blank-string-to-`NULL` normalization for `orcid_id`, format validation for phone/ORCID/Google Scholar URL, and duplicate email/ORCID checks.
+  - Full React `Profile` management UI with permitted personal & scholarly fields, read-only institutional panel, persisted reload, reset changes, validation errors, and `MeView`/`UserSerializer` self-service guards.
 - **Backend Root URL (`/`) Status & Routing Fix:**
-  - Added public `BackendRootView` at `""` (`/`) in `backend/config/urls.py` returning `200 OK` (`503` if DB unreachable) with application status and endpoint map while preserving `/django-admin/` and `/api/`.
+  - Public `BackendRootView` at `""` (`/`) in `backend/config/urls.py` returning `200 OK` (`503` if DB unreachable) with application status and endpoint map while preserving `/django-admin/` and `/api/`.
 - **Single Active Appraisal Period Enforcement:**
   - Application and database-level (`UniqueConstraint` on `is_active=True`, `CheckConstraint` on `end_date > start_date`) enforcement of a single active `AppraisalPeriod`, non-overlapping date validation, safe atomic deactivation, deterministic period selection, and active-period submission guards.
 - **Appraisal Score Recalculation & Immutable Score Snapshots:**
@@ -19,21 +22,15 @@
   - Read-only `department` on self-service profile APIs (`/api/auth/me/`); admin-only updates via `/api/users/{id}/` with audit logging.
 
 ## Files Modified
-- `frontend/src/App.jsx`: Implemented complete faculty profile management UI with permitted personal & scholarly fields, read-only institutional panel, inline/banner validation errors, success messages, and persisted profile reload.
-- `frontend/src/styles.css`: Added `.field-error`, `.readonly-input`, and `input[aria-invalid="true"]` styles consistent with the design system.
-- `frontend/src/App.test.jsx`: Added Vitest tests verifying permitted profile editing, persisted reload, read-only institutional fields, and validation error display.
-- `backend/core/serializers.py`: Enhanced `UserSerializer` with `self_service` read-only guards, `email_verified` read-only field, and validation for `first_name`, `last_name`, `email`, `phone`, `orcid_id`, and `google_scholar_url`.
-- `backend/core/views.py`: Updated `MeView` to pass `self_service=True`, refresh persisted user state, and record `changed_fields` in audit events.
-- `backend/core/tests.py`: Added `FacultyProfileManagementTests` covering permitted edits, reload persistence, blank/invalid/duplicate validation, and privilege escalation prevention.
+- `frontend/src/App.jsx`: Added activity edit mode reusing the existing activity form, prepopulation of saved fields, delete confirmation dialog, per-item & active-period lock/revision awareness, field-level & banner API error display, and list refresh after mutations.
+- `frontend/src/App.test.jsx`: Added Vitest coverage for activity editing, prepopulation, validation error display, confirmation-dialog deletion, locked-period action prevention, and revision-requested unlocking.
 - `IMPLEMENTATION_STATUS.md`: Updated implementation status.
 
 ## Database Migrations
-- None required (`User` already contains all profile fields; migrations `0008` and `0009` remain applied).
+- None required (existing backend `ActivityViewSet` CRUD endpoints and `0008`/`0009` migrations are reused).
 
 ## Tests Performed
-- **Django System Check:** `python manage.py check` — 0 issues.
-- **Backend Profile & Security Test Suites:** `python manage.py test core.tests.FacultyProfileManagementTests core.tests.DepartmentSecurityTests` — 9/9 passed (`18.977s`).
-- **Frontend Vitest Suite:** `npm --prefix FacultyAdvance\frontend test` — 6/6 passed (`App.test.jsx`).
+- **Frontend Vitest Suite:** `npm --prefix FacultyAdvance\frontend test` — 8/8 passed (`App.test.jsx`), including activity edit prepopulation, API validation error handling, delete confirmation modal, `REVISION` unlocking, and locked-state action blocking.
 - **Frontend Production Build:** `npm --prefix FacultyAdvance\frontend run build` — Vite v5.4.21 built cleanly with 0 errors (`1643 modules transformed`).
 
 ## Known Limitations

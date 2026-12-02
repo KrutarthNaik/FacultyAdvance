@@ -11,6 +11,7 @@ vi.mock('./api', () => ({
     get: vi.fn(),
     post: vi.fn(),
     patch: vi.fn(),
+    delete: vi.fn(),
     defaults: { baseURL: '/api/' },
   },
 }))
@@ -190,5 +191,166 @@ describe('sign-in experience', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent(
       'Enter a valid ORCID iD in the format 0000-0002-1825-0097.',
     )
+  })
+
+  it('prepopulates the activity form for editing, handles validation errors, updates, and deletes with confirmation', async () => {
+    localStorage.setItem('access_token', 'faculty-token')
+    window.history.replaceState({}, '', '/activities')
+    let records = [
+      {
+        id: 21,
+        category: 'FDP',
+        category_label: 'FDP / Workshop',
+        title: 'Initial Workshop',
+        description: 'Three-day workshop',
+        activity_date: '2026-07-10',
+        organizer: 'State University',
+        authors: '',
+        journal_or_venue: 'Main Auditorium',
+        doi: '',
+        role_or_level: 'Participant',
+        verification_status: 'PENDING',
+        is_locked: false,
+        evidence: [],
+      },
+    ]
+
+    api.get.mockImplementation((url) => {
+      if (url === 'auth/me/') {
+        return Promise.resolve({ data: { id: 3, username: 'faculty', role: 'FACULTY', first_name: 'Aarav' } })
+      }
+      if (url === 'activities/') return Promise.resolve({ data: { results: [...records] } })
+      if (url === 'submissions/') return Promise.resolve({ data: { results: [] } })
+      if (url === 'periods/') {
+        return Promise.resolve({
+          data: { results: [{ id: 1, name: 'AY 2026-27', start_date: '2026-04-01', end_date: '2027-03-31', is_active: true }] },
+        })
+      }
+      return Promise.reject(new Error(`Unexpected GET ${url}`))
+    })
+
+    // First PATCH fails with a validation error, second succeeds
+    api.patch
+      .mockRejectedValueOnce({
+        response: { data: { doi: ['Enter a valid DOI identifier.'] } },
+      })
+      .mockImplementationOnce((url, payload) => {
+        records = records.map((item) => (item.id === 21 ? { ...item, ...payload } : item))
+        return Promise.resolve({ data: records[0] })
+      })
+
+    api.delete.mockImplementation(() => {
+      records = []
+      return Promise.resolve({ status: 204 })
+    })
+
+    const user = userEvent.setup()
+    render(<BrowserRouter><App /></BrowserRouter>)
+
+    expect(await screen.findByText('Initial Workshop')).toBeVisible()
+    await user.click(screen.getByRole('button', { name: 'Edit Initial Workshop' }))
+
+    // Existing form is reused in edit mode and prepopulated
+    expect(screen.getByRole('heading', { name: 'Edit activity', level: 3 })).toBeVisible()
+    expect(screen.getByLabelText(/Title/i)).toHaveValue('Initial Workshop')
+    expect(screen.getByLabelText(/Organizer \/ funding body/i)).toHaveValue('State University')
+    expect(screen.getByLabelText(/Role \/ level/i)).toHaveValue('Participant')
+
+    await user.type(screen.getByLabelText(/DOI/i), 'invalid-doi')
+    await user.click(screen.getByRole('button', { name: 'Update activity' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('Enter a valid DOI identifier.')
+
+    const titleInput = screen.getByLabelText(/Title/i)
+    await user.clear(titleInput)
+    await user.type(titleInput, 'Updated AI Workshop')
+    await user.clear(screen.getByLabelText(/DOI/i))
+    await user.click(screen.getByRole('button', { name: 'Update activity' }))
+
+    expect(await screen.findByRole('status')).toHaveTextContent('Activity updated successfully.')
+    expect(await screen.findByText('Updated AI Workshop')).toBeVisible()
+
+    // Delete with confirmation modal
+    await user.click(screen.getByRole('button', { name: 'Delete Updated AI Workshop' }))
+    expect(await screen.findByRole('dialog')).toHaveTextContent('Updated AI Workshop')
+    await user.click(screen.getByRole('button', { name: 'Delete activity' }))
+
+    await waitFor(() => expect(api.delete).toHaveBeenCalledWith('activities/21/'))
+    expect(await screen.findByText('No activities yet')).toBeVisible()
+  })
+
+  it('blocks edit/delete when locked and enables edit/delete for revision-requested appraisals', async () => {
+    localStorage.setItem('access_token', 'faculty-token')
+    window.history.replaceState({}, '', '/activities')
+
+    // Case 1: Revision requested on active period, while an older 2025 activity remains locked
+    api.get.mockImplementation((url) => {
+      if (url === 'auth/me/') {
+        return Promise.resolve({ data: { id: 3, username: 'faculty', role: 'FACULTY', first_name: 'Aarav' } })
+      }
+      if (url === 'activities/') {
+        return Promise.resolve({
+          data: {
+            results: [
+              { id: 31, category: 'PUBLICATION', category_label: 'Research publication', title: '2026 Revision Paper', activity_date: '2026-08-01', verification_status: 'PENDING', is_locked: false, evidence: [] },
+              { id: 32, category: 'BOOK', category_label: 'Book / Chapter', title: '2025 Approved Book', activity_date: '2025-08-01', verification_status: 'VERIFIED', is_locked: true, evidence: [] },
+            ],
+          },
+        })
+      }
+      if (url === 'submissions/') {
+        return Promise.resolve({
+          data: { results: [{ id: 5, period: 2, period_name: 'AY 2026-27', status: 'REVISION' }] },
+        })
+      }
+      if (url === 'periods/') {
+        return Promise.resolve({
+          data: { results: [{ id: 2, name: 'AY 2026-27', start_date: '2026-04-01', end_date: '2027-03-31', is_active: true }] },
+        })
+      }
+      return Promise.reject(new Error(`Unexpected GET ${url}`))
+    })
+
+    const { unmount } = render(<BrowserRouter><App /></BrowserRouter>)
+
+    expect(await screen.findByText(/Revision requested by reviewer/i)).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Add activity' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Edit 2026 Revision Paper' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Delete 2026 Revision Paper' })).toBeEnabled()
+    expect(screen.queryByRole('button', { name: 'Edit 2025 Approved Book' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Delete 2025 Approved Book' })).not.toBeInTheDocument()
+    unmount()
+
+    // Case 2: Submitted / locked active appraisal disables add, edit, and delete
+    api.get.mockImplementation((url) => {
+      if (url === 'auth/me/') {
+        return Promise.resolve({ data: { id: 3, username: 'faculty', role: 'FACULTY', first_name: 'Aarav' } })
+      }
+      if (url === 'activities/') {
+        return Promise.resolve({
+          data: {
+            results: [
+              { id: 31, category: 'PUBLICATION', category_label: 'Research publication', title: '2026 Submitted Paper', activity_date: '2026-08-01', verification_status: 'VERIFIED', is_locked: true, evidence: [] },
+            ],
+          },
+        })
+      }
+      if (url === 'submissions/') {
+        return Promise.resolve({
+          data: { results: [{ id: 5, period: 2, period_name: 'AY 2026-27', status: 'SUBMITTED' }] },
+        })
+      }
+      if (url === 'periods/') {
+        return Promise.resolve({
+          data: { results: [{ id: 2, name: 'AY 2026-27', start_date: '2026-04-01', end_date: '2027-03-31', is_active: true }] },
+        })
+      }
+      return Promise.reject(new Error(`Unexpected GET ${url}`))
+    })
+
+    render(<BrowserRouter><App /></BrowserRouter>)
+    expect(await screen.findByText('2026 Submitted Paper')).toBeVisible()
+    expect(screen.getByRole('button', { name: /Activities locked/i })).toBeDisabled()
+    expect(screen.queryByRole('button', { name: /Edit 2026 Submitted Paper/i })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /Delete 2026 Submitted Paper/i })).not.toBeInTheDocument()
   })
 })

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
-import { Activity as ActivityIcon, AlertCircle, ArrowDownToLine, Bell, BookOpen, BriefcaseBusiness, ChartNoAxesCombined, CheckCircle2, ChevronRight, ClipboardList, FileText, GraduationCap, LayoutDashboard, Lock, LogOut, Menu, Plus, RefreshCw, Search, ShieldCheck, UserRound, X } from 'lucide-react'
+import { Activity as ActivityIcon, AlertCircle, ArrowDownToLine, Bell, BookOpen, BriefcaseBusiness, ChartNoAxesCombined, CheckCircle2, ChevronRight, ClipboardList, FileText, GraduationCap, LayoutDashboard, Lock, LogOut, Menu, Pencil, Plus, RefreshCw, Search, ShieldCheck, Trash2, UserRound, X } from 'lucide-react'
 import api from './api'
 
 const categories = [
@@ -355,8 +355,22 @@ function CriteriaManagement(){
 }
 
 function Activities({user}){
- const [items,setItems]=useState([]);const [show,setShow]=useState(false);const [busy,setBusy]=useState(false);const [error,setError]=useState('');const [success,setSuccess]=useState('');const [form,setForm]=useState({category:'PUBLICATION',title:'',description:'',activity_date:new Date().toISOString().slice(0,10),organizer:'',authors:'',journal_or_venue:'',doi:'',role_or_level:''});const [file,setFile]=useState(null)
+ const emptyForm=()=>({category:'PUBLICATION',title:'',description:'',activity_date:new Date().toISOString().slice(0,10),organizer:'',authors:'',journal_or_venue:'',doi:'',role_or_level:''})
+ const [items,setItems]=useState([])
+ const [show,setShow]=useState(false)
+ const [editingActivity,setEditingActivity]=useState(null)
+ const [confirmDelete,setConfirmDelete]=useState(null)
+ const [deleting,setDeleting]=useState(false)
+ const [busy,setBusy]=useState(false)
+ const [error,setError]=useState('')
+ const [success,setSuccess]=useState('')
+ const [fieldErrors,setFieldErrors]=useState({})
+ const [form,setForm]=useState(emptyForm)
+ const [file,setFile]=useState(null)
  const [isLocked,setIsLocked]=useState(false)
+ const [isRevision,setIsRevision]=useState(false)
+ const [activePeriod,setActivePeriod]=useState(null)
+
  const load=async()=>{
   try{
    const [actRes,subRes,perRes]=await Promise.all([
@@ -369,59 +383,261 @@ function Activities({user}){
    if(user.role==='FACULTY'){
     const submissions=subRes.data.results||subRes.data||[]
     const periods=perRes.data.results||perRes.data||[]
-    const activePeriod=periods.find(p=>p.is_active)
+    const currentPeriod=periods.find(p=>p.is_active)||null
+    setActivePeriod(currentPeriod)
     const lockedStatuses=['SUBMITTED','UNDER_REVIEW','APPROVED','REJECTED']
-    const activeSubmission=activePeriod?submissions.find(s=>s.period===activePeriod.id||s.period_name===activePeriod.name):null
-    const submissionLocked=activeSubmission&&lockedStatuses.includes(activeSubmission.status)
-    const itemsLocked=activities.some(a=>a.is_locked)
-    const locked=Boolean(submissionLocked||itemsLocked)
+    const activeSubmission=currentPeriod?submissions.find(s=>s.period===currentPeriod.id||s.period_name===currentPeriod.name):null
+    const revisionMode=activeSubmission?.status==='REVISION'
+    setIsRevision(Boolean(revisionMode))
+    const submissionLocked=Boolean(activeSubmission&&lockedStatuses.includes(activeSubmission.status))
+    const fallbackLocked=!currentPeriod&&submissions.length===0&&activities.length>0&&activities.every(a=>a.is_locked)
+    const locked=revisionMode?false:Boolean(submissionLocked||fallbackLocked)
     setIsLocked(locked)
-    if(locked)setShow(false)
+    if(locked){
+     setShow(false)
+     setEditingActivity(null)
+     setConfirmDelete(null)
+    }
    }
   }catch{
    setError('Unable to load activities.')
   }
  }
  useEffect(()=>{load()},[])
- const change=e=>setForm({...form,[e.target.name]:e.target.value})
+
+ const isItemLocked=a=>Boolean(a.is_locked)||(isLocked&&(!activePeriod||(a.activity_date>=activePeriod.start_date&&a.activity_date<=activePeriod.end_date)))
+
+ const closeForm=()=>{
+  setShow(false)
+  setEditingActivity(null)
+  setForm(emptyForm())
+  setFile(null)
+  setFieldErrors({})
+ }
+
+ const toggleAddForm=()=>{
+  if(isLocked)return
+  if(show&&!editingActivity){
+   closeForm()
+   return
+  }
+  setEditingActivity(null)
+  setForm(emptyForm())
+  setFile(null)
+  setFieldErrors({})
+  setError('')
+  setSuccess('')
+  setShow(true)
+ }
+
+ const startEdit=a=>{
+  if(isItemLocked(a)){
+   setError('Your appraisal has been submitted and is currently locked. Activities cannot be modified unless your HOD requests a revision.')
+   return
+  }
+  setEditingActivity(a)
+  setForm({
+   category:a.category||'PUBLICATION',
+   title:a.title||'',
+   description:a.description||'',
+   activity_date:a.activity_date||new Date().toISOString().slice(0,10),
+   organizer:a.organizer||'',
+   authors:a.authors||'',
+   journal_or_venue:a.journal_or_venue||'',
+   doi:a.doi||'',
+   role_or_level:a.role_or_level||'',
+  })
+  setFile(null)
+  setFieldErrors({})
+  setError('')
+  setSuccess('')
+  setShow(true)
+ }
+
+ const requestDelete=a=>{
+  if(isItemLocked(a)){
+   setError('Your appraisal has been submitted and is currently locked. Activities cannot be modified unless your HOD requests a revision.')
+   return
+  }
+  setError('')
+  setSuccess('')
+  setConfirmDelete(a)
+ }
+
+ const extractFieldErrors=err=>{
+  const data=err.response?.data
+  if(!data||typeof data!=='object')return {}
+  const next={}
+  for(const [field,val] of Object.entries(data)){
+   if(field==='detail')continue
+   const list=Array.isArray(val)?val:[val]
+   next[field]=list.map(item=>typeof item==='string'?item:JSON.stringify(item)).join(' ')
+  }
+  return next
+ }
+
+ const change=e=>{
+  const {name,value}=e.target
+  setForm(current=>({...current,[name]:value}))
+  if(fieldErrors[name])setFieldErrors(current=>({...current,[name]:''}))
+ }
+
  const submit=async e=>{
   e.preventDefault()
-  if(isLocked){
+  if(editingActivity?isItemLocked(editingActivity):isLocked){
    setError('Your appraisal has been submitted and is currently locked. Activities cannot be modified unless your HOD requests a revision.')
-   setShow(false)
+   closeForm()
    return
   }
   if(file&&file.size>evidenceUploadMaxMb*1024*1024){setError(`Evidence file must be ${evidenceUploadMaxMb} MB or smaller.`);return}
-  setBusy(true);setError('');setSuccess('')
+  setBusy(true);setError('');setSuccess('');setFieldErrors({})
   try{
-   const {data}=await api.post('activities/',form)
+   const {data}=editingActivity
+    ?await api.patch(`activities/${editingActivity.id}/`,form)
+    :await api.post('activities/',form)
    if(file){
     const fd=new FormData()
     fd.append('file',file)
     await api.post(`activities/${data.id}/evidence/`,fd,{headers:{'Content-Type':'multipart/form-data'}})
    }
-   setSuccess('Activity saved. It is now pending verification.')
-   setForm({...form,title:'',description:'',doi:'',authors:'',journal_or_venue:''})
-   setFile(null)
-   setShow(false)
-   load()
+   setSuccess(editingActivity?'Activity updated successfully.':'Activity saved. It is now pending verification.')
+   closeForm()
+   await load()
   }catch(e){
    const detailMsg=e.response?.data?.detail
    const isLockError=e.response?.status===409||(typeof detailMsg==='string'&&detailMsg.toLowerCase().includes('locked'))
    if(isLockError){
-    setIsLocked(true)
-    setShow(false)
-    setError('Your appraisal has been submitted and is currently locked. Activities cannot be modified unless your HOD requests a revision.')
+    setError(typeof detailMsg==='string'?detailMsg:'Your appraisal has been submitted and is currently locked. Activities cannot be modified unless your HOD requests a revision.')
+    closeForm()
+    await load()
    }else{
-    setError(apiErrorMessage(e,'Could not save activity.'))
+    setFieldErrors(extractFieldErrors(e))
+    setError(apiErrorMessage(e,editingActivity?'Could not update activity.':'Could not save activity.'))
    }
   }finally{
    setBusy(false)
   }
  }
- const verify=async(id,verification_status)=>{try{await api.post(`activities/${id}/verify/`,{verification_status});load()}catch(e){setError('Could not update verification status.')}}
- return <><PageIntro title={user.role==='FACULTY'?'Academic activities':'Department activities'} description={user.role==='FACULTY'?'Maintain a complete record of your teaching, research and institutional contributions.':'Review academic activities submitted by faculty in your access scope.'} action={user.role==='FACULTY'?(isLocked?<button className="secondary-btn" disabled title="Appraisal is locked. Activities cannot be modified."><Lock size={16}/> Activities locked</button>:<button className="primary-btn" onClick={()=>setShow(!show)}><Plus size={17}/> Add activity</button>):null}/>{isLocked&&<div className="alert info" role="status"><Lock size={16}/><span>Your appraisal has been submitted and is currently locked. Activities cannot be modified unless your HOD requests a revision.</span></div>}{error&&<div className="alert error" role="alert">{error}</div>}{success&&<div className="alert success" role="status">{success}</div>}{show&&!isLocked&&<form className="panel activity-form" onSubmit={submit}><div className="panel-heading"><div><h3>Add an activity</h3><p>Enter the activity details and attach evidence, if available.</p></div><button className="icon-button" type="button" onClick={()=>setShow(false)}><X size={18}/></button></div><div className="form-grid"><label>Activity category<select name="category" value={form.category} onChange={change}>{categories.map(x=><option value={x[0]} key={x[0]}>{x[1]}</option>)}</select></label><label>Activity date<input type="date" name="activity_date" value={form.activity_date} onChange={change} required/></label></div><label>Title<input name="title" value={form.title} onChange={change} required placeholder="Enter activity or publication title"/></label><div className="form-grid"><label>Authors (optional)<input name="authors" value={form.authors} onChange={change}/></label><label>Journal / venue / organization<input name="journal_or_venue" value={form.journal_or_venue} onChange={change}/></label></div><div className="form-grid"><label>DOI (if applicable)<input name="doi" value={form.doi} onChange={change}/></label><label>Organizer / funding body<input name="organizer" value={form.organizer} onChange={change}/></label></div><label>Details<textarea name="description" value={form.description} onChange={change} rows="3"/></label><label>Supporting evidence (PDF/JPG/PNG, max {evidenceUploadMaxMb} MB)<input type="file" accept=".pdf,.jpg,.jpeg,.png" onChange={e=>setFile(e.target.files[0]||null)}/></label><div className="form-actions"><button className="secondary-btn" type="button" onClick={()=>setShow(false)}>Cancel</button><button className="primary-btn" disabled={busy}>{busy?'Saving…':'Save activity'}</button></div></form>}
- <div className="panel table-panel"><div className="table-toolbar"><div><h3>Activity history</h3><p>{items.length} record(s) found</p></div><span className="hint">Only verified activities contribute to the score.</span></div>{items.length===0?<EmptyState title="No activities yet" description="Add your first research, teaching or academic activity."/>:<div className="table-wrap"><table><thead><tr><th>Activity</th><th>Category</th><th>Date</th><th>Evidence</th><th>Status</th>{user.role!=='FACULTY'&&<th>Review</th>}</tr></thead><tbody>{items.map(a=><tr key={a.id}><td><b>{a.title}</b><small>{a.doi||a.journal_or_venue||a.faculty_name||''}</small></td><td>{a.category_label}</td><td>{fmtDate(a.activity_date)}</td><td>{a.evidence?.length ? <EvidenceDownload evidence={a.evidence[0]} /> : '—'}</td><td><StatusBadge status={a.verification_status}/></td>{user.role!=='FACULTY'&&<td><div className="inline-actions"><button className="tiny-btn green" onClick={()=>verify(a.id,'VERIFIED')}>Verify</button><button className="tiny-btn red" onClick={()=>verify(a.id,'REJECTED')}>Reject</button></div></td>}</tr>)}</tbody></table></div>}</div></>
+
+ const confirmDeleteActivity=async()=>{
+  if(!confirmDelete)return
+  setDeleting(true);setError('');setSuccess('')
+  try{
+   await api.delete(`activities/${confirmDelete.id}/`)
+   if(editingActivity?.id===confirmDelete.id)closeForm()
+   setConfirmDelete(null)
+   setSuccess('Activity deleted.')
+   await load()
+  }catch(e){
+   const detailMsg=e.response?.data?.detail
+   const isLockError=e.response?.status===409||(typeof detailMsg==='string'&&detailMsg.toLowerCase().includes('locked'))
+   setConfirmDelete(null)
+   if(isLockError){
+    setError(typeof detailMsg==='string'?detailMsg:'Your appraisal has been submitted and is currently locked. Activities cannot be modified unless your HOD requests a revision.')
+    await load()
+   }else{
+    setError(apiErrorMessage(e,'Could not delete activity.'))
+   }
+  }finally{
+   setDeleting(false)
+  }
+ }
+
+ const verify=async(id,verification_status)=>{try{await api.post(`activities/${id}/verify/`,{verification_status});load()}catch{setError('Could not update verification status.')}}
+
+ return <>
+  <PageIntro
+   title={user.role==='FACULTY'?'Academic activities':'Department activities'}
+   description={user.role==='FACULTY'?'Maintain a complete record of your teaching, research and institutional contributions.':'Review academic activities submitted by faculty in your access scope.'}
+   action={user.role==='FACULTY'?(isLocked?<button className="secondary-btn" disabled title="Appraisal is locked. Activities cannot be modified."><Lock size={16}/> Activities locked</button>:<button className="primary-btn" onClick={toggleAddForm}><Plus size={17}/> Add activity</button>):null}
+  />
+  {isLocked&&<div className="alert info" role="status"><Lock size={16}/><span>Your appraisal has been submitted and is currently locked. Activities cannot be modified unless your HOD requests a revision.</span></div>}
+  {isRevision&&!isLocked&&<div className="alert warn" role="status"><AlertCircle size={16}/><span>Revision requested by reviewer: you may edit, add, or delete activities for {activePeriod?.name||'this appraisal period'} before resubmitting.</span></div>}
+  {error&&<div className="alert error" role="alert">{error}</div>}
+  {success&&<div className="alert success" role="status">{success}</div>}
+  {show&&(editingActivity?!isItemLocked(editingActivity):!isLocked)&&<form className="panel activity-form" onSubmit={submit}>
+   <div className="panel-heading">
+    <div>
+     <h3>{editingActivity?'Edit activity':'Add an activity'}</h3>
+     <p>{editingActivity?'Update the saved activity details below or attach supporting evidence.':'Enter the activity details and attach evidence, if available.'}</p>
+    </div>
+    <button className="icon-button" type="button" onClick={closeForm} aria-label="Close activity form"><X size={18}/></button>
+   </div>
+   <div className="form-grid">
+    <label>Activity category
+     <select name="category" value={form.category} onChange={change}>{categories.map(x=><option value={x[0]} key={x[0]}>{x[1]}</option>)}</select>
+     {fieldErrors.category&&<small className="field-error">{fieldErrors.category}</small>}
+    </label>
+    <label>Activity date
+     <input type="date" name="activity_date" value={form.activity_date} onChange={change} required aria-invalid={Boolean(fieldErrors.activity_date)}/>
+     {fieldErrors.activity_date&&<small className="field-error">{fieldErrors.activity_date}</small>}
+    </label>
+   </div>
+   <label>Title
+    <input name="title" value={form.title} onChange={change} required placeholder="Enter activity or publication title" aria-invalid={Boolean(fieldErrors.title)}/>
+    {fieldErrors.title&&<small className="field-error">{fieldErrors.title}</small>}
+   </label>
+   <div className="form-grid">
+    <label>Authors (optional)
+     <input name="authors" value={form.authors} onChange={change}/>
+     {fieldErrors.authors&&<small className="field-error">{fieldErrors.authors}</small>}
+    </label>
+    <label>Journal / venue / organization
+     <input name="journal_or_venue" value={form.journal_or_venue} onChange={change}/>
+     {fieldErrors.journal_or_venue&&<small className="field-error">{fieldErrors.journal_or_venue}</small>}
+    </label>
+   </div>
+   <div className="form-grid">
+    <label>DOI (if applicable)
+     <input name="doi" value={form.doi} onChange={change}/>
+     {fieldErrors.doi&&<small className="field-error">{fieldErrors.doi}</small>}
+    </label>
+    <label>Organizer / funding body
+     <input name="organizer" value={form.organizer} onChange={change}/>
+     {fieldErrors.organizer&&<small className="field-error">{fieldErrors.organizer}</small>}
+    </label>
+   </div>
+   <label>Role / level (optional)
+    <input name="role_or_level" value={form.role_or_level} onChange={change} placeholder="For example, Principal Investigator, Keynote Speaker, National"/>
+    {fieldErrors.role_or_level&&<small className="field-error">{fieldErrors.role_or_level}</small>}
+   </label>
+   <label>Details
+    <textarea name="description" value={form.description} onChange={change} rows="3"/>
+    {fieldErrors.description&&<small className="field-error">{fieldErrors.description}</small>}
+   </label>
+   <label>Supporting evidence (PDF/JPG/PNG, max {evidenceUploadMaxMb} MB)
+    <input type="file" accept=".pdf,.jpg,.jpeg,.png" onChange={e=>setFile(e.target.files[0]||null)}/>
+    {editingActivity?.evidence?.length>0&&<small className="hint">Current file: {editingActivity.evidence[0].original_name||'Attached document'}. Leave empty to keep existing evidence.</small>}
+   </label>
+   <div className="form-actions">
+    <button className="secondary-btn" type="button" onClick={closeForm} disabled={busy}>Cancel</button>
+    <button className="primary-btn" disabled={busy}>{busy?'Saving…':(editingActivity?'Update activity':'Save activity')}</button>
+   </div>
+  </form>}
+  <div className="panel table-panel">
+   <div className="table-toolbar"><div><h3>Activity history</h3><p>{items.length} record(s) found</p></div><span className="hint">Only verified activities contribute to the score.</span></div>
+   {items.length===0?<EmptyState title="No activities yet" description="Add your first research, teaching or academic activity."/>:<div className="table-wrap"><table><thead><tr><th>Activity</th><th>Category</th><th>Date</th><th>Evidence</th><th>Status</th><th>{user.role==='FACULTY'?'Actions':'Review'}</th></tr></thead><tbody>{items.map(a=>{const lockedRow=isItemLocked(a);return <tr key={a.id}><td><b>{a.title}</b><small>{a.doi||a.journal_or_venue||a.faculty_name||''}</small>{a.reviewer_note&&<small className="hint">Reviewer note: {a.reviewer_note}</small>}</td><td>{a.category_label}</td><td>{fmtDate(a.activity_date)}</td><td>{a.evidence?.length ? <EvidenceDownload evidence={a.evidence[0]} /> : '—'}</td><td><StatusBadge status={a.verification_status}/></td><td>{user.role==='FACULTY'?(lockedRow?<span className="status-badge neutral" title="Locked because an appraisal for this period has been submitted"><Lock size={11}/> Locked</span>:<div className="inline-actions"><button type="button" className="tiny-btn" onClick={()=>startEdit(a)} disabled={busy||deleting} aria-label={`Edit ${a.title}`}><Pencil size={11}/> Edit</button><button type="button" className="tiny-btn red" onClick={()=>requestDelete(a)} disabled={busy||deleting} aria-label={`Delete ${a.title}`}><Trash2 size={11}/> Delete</button></div>):<div className="inline-actions"><button className="tiny-btn green" onClick={()=>verify(a.id,'VERIFIED')}>Verify</button><button className="tiny-btn red" onClick={()=>verify(a.id,'REJECTED')}>Reject</button></div>}</td></tr>})}</tbody></table></div>}
+  </div>
+  {confirmDelete&&<div className="modal-backdrop" onMouseDown={e=>e.target===e.currentTarget&&!deleting&&setConfirmDelete(null)}>
+   <div className="review-modal" role="dialog" aria-modal="true" aria-labelledby="delete-activity-heading" style={{maxWidth:'460px'}}>
+    <div className="modal-heading">
+     <div>
+      <span className="eyebrow">CONFIRM DELETION</span>
+      <h2 id="delete-activity-heading">Delete activity?</h2>
+      <p>{confirmDelete.category_label} · {fmtDate(confirmDelete.activity_date)}</p>
+     </div>
+     <button className="icon-button" type="button" onClick={()=>setConfirmDelete(null)} disabled={deleting} aria-label="Close confirmation dialog"><X size={19}/></button>
+    </div>
+    <div className="modal-body">
+     <p style={{fontSize:'12px',color:'#344a60',lineHeight:1.6,margin:0}}>Are you sure you want to permanently delete <b>{confirmDelete.title}</b>? This action cannot be undone.</p>
+    </div>
+    <div className="modal-actions">
+     <button type="button" className="secondary-btn" onClick={()=>setConfirmDelete(null)} disabled={deleting}>Cancel</button>
+     <button type="button" className="danger-btn" onClick={confirmDeleteActivity} disabled={deleting}>{deleting?'Deleting…':'Delete activity'}</button>
+    </div>
+   </div>
+  </div>}
+ </>
 }
 
 function Research({user}){
