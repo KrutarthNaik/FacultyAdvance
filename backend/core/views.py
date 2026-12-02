@@ -348,11 +348,24 @@ class SecureTokenObtainPairView(TokenObtainPairView):
 
 class MeView(APIView):
     def get(self, request):
-        return Response(UserSerializer(request.user, context={"request": request}).data)
+        request.user.refresh_from_db()
+        return Response(
+            UserSerializer(
+                request.user,
+                context={"request": request, "self_service": True},
+            ).data
+        )
+
     def patch(self, request):
         previous_email = request.user.email
-        serializer = UserSerializer(request.user, data=request.data, partial=True, context={"request": request})
+        serializer = UserSerializer(
+            request.user,
+            data=request.data,
+            partial=True,
+            context={"request": request, "self_service": True},
+        )
         serializer.is_valid(raise_exception=True)
+        changed_fields = sorted(serializer.validated_data.keys())
         user = serializer.save()
         if user.email != previous_email:
             user.email_verified = False
@@ -369,9 +382,15 @@ class MeView(APIView):
             actor=user,
             event_type="profile_updated",
             instance=user,
-            details={"email_changed": user.email != previous_email},
+            details={"email_changed": user.email != previous_email, "changed_fields": changed_fields},
         )
-        return Response(serializer.data)
+        user.refresh_from_db()
+        return Response(
+            UserSerializer(
+                user,
+                context={"request": request, "self_service": True},
+            ).data
+        )
 
 class UserViewSet(viewsets.ModelViewSet):
     queryset = User.objects.all().order_by("id")

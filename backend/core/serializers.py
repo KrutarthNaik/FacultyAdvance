@@ -1,3 +1,4 @@
+import re
 from django.contrib.auth import get_user_model, password_validation
 from django.urls import reverse
 from urllib.parse import urlparse, parse_qs
@@ -22,28 +23,111 @@ User = get_user_model()
 class UserSerializer(serializers.ModelSerializer):
     class Meta:
         model = User
-        fields = ["id", "username", "email", "first_name", "last_name", "role", "employee_code", "department", "designation", "phone", "orcid_id", "google_scholar_url"]
-        read_only_fields = ["id", "username", "role", "employee_code", "department", "designation"]
+        fields = [
+            "id",
+            "username",
+            "email",
+            "email_verified",
+            "first_name",
+            "last_name",
+            "role",
+            "employee_code",
+            "department",
+            "designation",
+            "phone",
+            "orcid_id",
+            "google_scholar_url",
+        ]
+        read_only_fields = [
+            "id",
+            "username",
+            "email_verified",
+            "role",
+            "employee_code",
+            "department",
+            "designation",
+        ]
+        extra_kwargs = {
+            "orcid_id": {"validators": []},
+        }
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         request = self.context.get("request")
         user = getattr(request, "user", None)
-        if user and user.is_authenticated and (user.is_superuser or getattr(user, "role", None) in ("ADMIN", User.Role.ADMIN)):
+        if (
+            not self.context.get("self_service")
+            and user
+            and user.is_authenticated
+            and (user.is_superuser or getattr(user, "role", None) in ("ADMIN", User.Role.ADMIN))
+        ):
             for field in ["role", "employee_code", "department", "designation"]:
                 if field in self.fields:
                     self.fields[field].read_only = False
 
+    def validate_first_name(self, value):
+        cleaned = (value or "").strip()
+        if self.context.get("self_service") and not cleaned:
+            raise serializers.ValidationError("First name cannot be blank.")
+        return cleaned
+
+    def validate_last_name(self, value):
+        cleaned = (value or "").strip()
+        if self.context.get("self_service") and not cleaned:
+            raise serializers.ValidationError("Last name cannot be blank.")
+        return cleaned
+
+    def validate_email(self, value):
+        cleaned = (value or "").strip()
+        if self.context.get("self_service") and not cleaned:
+            raise serializers.ValidationError("Official email address cannot be blank.")
+        if cleaned:
+            qs = User.objects.filter(email__iexact=cleaned)
+            if self.instance is not None:
+                qs = qs.exclude(pk=self.instance.pk)
+            if qs.exists():
+                raise serializers.ValidationError("An account with this email address already exists.")
+        return cleaned
+
+    def validate_phone(self, value):
+        cleaned = (value or "").strip()
+        if not cleaned:
+            return ""
+        digits = [ch for ch in cleaned if ch.isdigit()]
+        if not re.fullmatch(r"[0-9+\-() ]{7,20}", cleaned) or len(digits) < 7 or len(digits) > 15:
+            raise serializers.ValidationError(
+                "Enter a valid phone number (7 to 15 digits; +, -, spaces, and parentheses allowed)."
+            )
+        return cleaned
+
+    def validate_orcid_id(self, value):
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if not re.fullmatch(r"\d{4}-\d{4}-\d{4}-\d{3}[\dX]", cleaned):
+            raise serializers.ValidationError(
+                "Enter a valid ORCID iD in the format 0000-0002-1825-0097."
+            )
+        qs = User.objects.filter(orcid_id=cleaned)
+        if self.instance is not None:
+            qs = qs.exclude(pk=self.instance.pk)
+        if qs.exists():
+            raise serializers.ValidationError("This ORCID iD is already linked to another account.")
+        return cleaned
+
     def validate_google_scholar_url(self, value):
-        if not value:
-            return value
-        parsed = urlparse(value)
+        cleaned = (value or "").strip()
+        if not cleaned:
+            return ""
+        parsed = urlparse(cleaned)
         if (parsed.scheme != "https" or parsed.hostname != "scholar.google.com"
                 or parsed.path.rstrip("/") != "/citations" or not parse_qs(parsed.query).get("user")):
             raise serializers.ValidationError(
                 "Enter your public Google Scholar profile URL (https://scholar.google.com/citations?user=...)."
             )
-        return value
+        return cleaned
 
 class RegisterSerializer(serializers.ModelSerializer):
     password = serializers.CharField(write_only=True, min_length=12)

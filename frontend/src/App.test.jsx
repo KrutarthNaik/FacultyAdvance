@@ -10,6 +10,7 @@ vi.mock('./api', () => ({
   default: {
     get: vi.fn(),
     post: vi.fn(),
+    patch: vi.fn(),
     defaults: { baseURL: '/api/' },
   },
 }))
@@ -101,5 +102,93 @@ describe('sign-in experience', () => {
       version: 1,
       rules: {},
     })
+  })
+
+  it('allows faculty to edit permitted profile fields, reloads persisted data, and keeps institutional fields read-only', async () => {
+    localStorage.setItem('access_token', 'faculty-token')
+    window.history.replaceState({}, '', '/profile')
+    let persistedUser = {
+      id: 3,
+      username: 'faculty',
+      email: 'faculty@example.edu',
+      email_verified: true,
+      first_name: 'Aarav',
+      last_name: 'Shah',
+      role: 'FACULTY',
+      employee_code: 'FAC001',
+      department: 'Computer Engineering',
+      designation: 'Assistant Professor',
+      phone: '+91 98765 00000',
+      orcid_id: null,
+      google_scholar_url: '',
+    }
+    api.get.mockImplementation((url) => {
+      if (url === 'auth/me/') return Promise.resolve({ data: { ...persistedUser } })
+      return Promise.reject(new Error(`Unexpected GET ${url}`))
+    })
+    api.patch.mockImplementation((url, payload) => {
+      persistedUser = { ...persistedUser, ...payload }
+      return Promise.resolve({ data: { ...persistedUser } })
+    })
+
+    const user = userEvent.setup()
+    render(<BrowserRouter><App /></BrowserRouter>)
+
+    expect(await screen.findByRole('heading', { name: 'My profile', level: 2 })).toBeVisible()
+    expect(screen.getByLabelText('Department')).toHaveAttribute('readonly')
+    expect(screen.getByLabelText('Account role')).toHaveAttribute('readonly')
+    expect(screen.getByLabelText('Employee code')).toHaveAttribute('readonly')
+
+    const firstNameInput = screen.getByLabelText(/First name/i)
+    await user.clear(firstNameInput)
+    await user.type(firstNameInput, 'Dr. Aarav')
+    await user.type(screen.getByLabelText(/ORCID iD/i), '0000-0002-1825-0097')
+    await user.click(screen.getByRole('button', { name: 'Save profile' }))
+
+    expect(await screen.findByRole('status')).toHaveTextContent('Profile details saved.')
+    expect(api.patch).toHaveBeenCalledWith('auth/me/', {
+      first_name: 'Dr. Aarav',
+      last_name: 'Shah',
+      email: 'faculty@example.edu',
+      phone: '+91 98765 00000',
+      orcid_id: '0000-0002-1825-0097',
+      google_scholar_url: '',
+    })
+    expect(screen.getByLabelText(/First name/i)).toHaveValue('Dr. Aarav')
+  })
+
+  it('displays field validation errors returned by the profile API', async () => {
+    localStorage.setItem('access_token', 'faculty-token')
+    window.history.replaceState({}, '', '/profile')
+    api.get.mockResolvedValue({
+      data: {
+        id: 3,
+        username: 'faculty',
+        email: 'faculty@example.edu',
+        email_verified: true,
+        first_name: 'Aarav',
+        last_name: 'Shah',
+        role: 'FACULTY',
+        department: 'Computer Engineering',
+      },
+    })
+    api.patch.mockRejectedValue({
+      response: {
+        data: {
+          orcid_id: ['Enter a valid ORCID iD in the format 0000-0002-1825-0097.'],
+        },
+      },
+    })
+
+    const user = userEvent.setup()
+    render(<BrowserRouter><App /></BrowserRouter>)
+
+    await screen.findByRole('heading', { name: 'My profile', level: 2 })
+    await user.type(screen.getByLabelText(/ORCID iD/i), 'bad-id')
+    await user.click(screen.getByRole('button', { name: 'Save profile' }))
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Enter a valid ORCID iD in the format 0000-0002-1825-0097.',
+    )
   })
 })

@@ -2451,6 +2451,135 @@ class BackendRootRoutingTests(APITestCase):
         self.assertIn("submissions", auth_api_res.data)
 
 
+class FacultyProfileManagementTests(APITestCase):
+    """Tests for self-service faculty profile viewing, editing, validation, and permission guards."""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.faculty = User.objects.create_user(
+            username="prof_faculty",
+            email="prof_faculty@example.edu",
+            first_name="Meera",
+            last_name="Iyer",
+            password="StrongPassword123!",
+            role=User.Role.FACULTY,
+            department="Computer Engineering",
+            designation="Associate Professor",
+            employee_code="FAC-PROF-01",
+            phone="+91 98765 43210",
+            email_verified=True,
+        )
+        cls.other_user = User.objects.create_user(
+            username="prof_other",
+            email="prof_other@example.edu",
+            password="StrongPassword123!",
+            role=User.Role.FACULTY,
+            department="Physics",
+            orcid_id="0000-0002-1825-0097",
+            email_verified=True,
+        )
+
+    def test_faculty_can_view_and_update_permitted_profile_fields_and_reload(self):
+        self.client.force_authenticate(self.faculty)
+
+        get_res = self.client.get("/api/auth/me/")
+        self.assertEqual(get_res.status_code, 200)
+        self.assertEqual(get_res.data["department"], "Computer Engineering")
+        self.assertTrue(get_res.data["email_verified"])
+
+        patch_res = self.client.patch(
+            "/api/auth/me/",
+            {
+                "first_name": "Dr. Meera",
+                "last_name": "Iyer-Rao",
+                "phone": "+91 91234 56789",
+                "orcid_id": "0000-0001-5109-3700",
+                "google_scholar_url": "https://scholar.google.com/citations?user=AbCdEf123",
+            },
+            format="json",
+        )
+        self.assertEqual(patch_res.status_code, 200)
+
+        reloaded = self.client.get("/api/auth/me/")
+        self.assertEqual(reloaded.status_code, 200)
+        self.assertEqual(reloaded.data["first_name"], "Dr. Meera")
+        self.assertEqual(reloaded.data["last_name"], "Iyer-Rao")
+        self.assertEqual(reloaded.data["phone"], "+91 91234 56789")
+        self.assertEqual(reloaded.data["orcid_id"], "0000-0001-5109-3700")
+        self.assertEqual(
+            reloaded.data["google_scholar_url"],
+            "https://scholar.google.com/citations?user=AbCdEf123",
+        )
+
+        # Clearing optional ORCID stores NULL rather than colliding on empty strings
+        clear_res = self.client.patch("/api/auth/me/", {"orcid_id": ""}, format="json")
+        self.assertEqual(clear_res.status_code, 200)
+        self.assertIsNone(clear_res.data["orcid_id"])
+
+    def test_profile_validation_rejects_invalid_and_duplicate_inputs(self):
+        self.client.force_authenticate(self.faculty)
+
+        bad_blank = self.client.patch(
+            "/api/auth/me/",
+            {"first_name": "   ", "last_name": "", "phone": "123"},
+            format="json",
+        )
+        self.assertEqual(bad_blank.status_code, 400)
+        self.assertIn("first_name", bad_blank.data)
+        self.assertIn("last_name", bad_blank.data)
+        self.assertIn("phone", bad_blank.data)
+
+        bad_ids = self.client.patch(
+            "/api/auth/me/",
+            {
+                "orcid_id": "invalid-orcid",
+                "google_scholar_url": "https://example.com/profile",
+                "email": "PROF_OTHER@example.edu",
+            },
+            format="json",
+        )
+        self.assertEqual(bad_ids.status_code, 400)
+        self.assertIn("orcid_id", bad_ids.data)
+        self.assertIn("google_scholar_url", bad_ids.data)
+        self.assertIn("email", bad_ids.data)
+
+        dup_orcid = self.client.patch(
+            "/api/auth/me/",
+            {"orcid_id": "0000-0002-1825-0097"},
+            format="json",
+        )
+        self.assertEqual(dup_orcid.status_code, 400)
+        self.assertIn("orcid_id", dup_orcid.data)
+
+    def test_faculty_cannot_escalate_role_department_or_permissions_via_profile(self):
+        self.client.force_authenticate(self.faculty)
+        res = self.client.patch(
+            "/api/auth/me/",
+            {
+                "first_name": "UpdatedName",
+                "department": "Administration",
+                "role": "ADMIN",
+                "designation": "Vice Chancellor",
+                "employee_code": "ADM-001",
+                "is_staff": True,
+                "is_superuser": True,
+                "email_verified": False,
+            },
+            format="json",
+        )
+        self.assertEqual(res.status_code, 200)
+        self.faculty.refresh_from_db()
+        self.assertEqual(self.faculty.first_name, "UpdatedName")
+        self.assertEqual(self.faculty.department, "Computer Engineering")
+        self.assertEqual(self.faculty.role, User.Role.FACULTY)
+        self.assertEqual(self.faculty.designation, "Associate Professor")
+        self.assertEqual(self.faculty.employee_code, "FAC-PROF-01")
+        self.assertFalse(self.faculty.is_staff)
+        self.assertFalse(self.faculty.is_superuser)
+        self.assertTrue(self.faculty.email_verified)
+
+
+
 
 
 

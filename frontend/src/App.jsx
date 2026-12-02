@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
-import { Activity as ActivityIcon, AlertCircle, ArrowDownToLine, Bell, BookOpen, BriefcaseBusiness, ChartNoAxesCombined, CheckCircle2, ChevronRight, ClipboardList, FileText, GraduationCap, LayoutDashboard, Lock, LogOut, Menu, Plus, Search, ShieldCheck, UserRound, X } from 'lucide-react'
+import { Activity as ActivityIcon, AlertCircle, ArrowDownToLine, Bell, BookOpen, BriefcaseBusiness, ChartNoAxesCombined, CheckCircle2, ChevronRight, ClipboardList, FileText, GraduationCap, LayoutDashboard, Lock, LogOut, Menu, Plus, RefreshCw, Search, ShieldCheck, UserRound, X } from 'lucide-react'
 import api from './api'
 
 const categories = [
@@ -150,12 +150,197 @@ function NotificationsPage(){
 }
 
 function Profile({user,onUpdated}){
-  const [form,setForm]=useState({first_name:user.first_name||'',last_name:user.last_name||'',email:user.email||'',phone:user.phone||'',google_scholar_url:user.google_scholar_url||''})
-  const [busy,setBusy]=useState(false);const [error,setError]=useState('');const [success,setSuccess]=useState('')
-  const change=e=>setForm(current=>({...current,[e.target.name]:e.target.value}))
-  const submit=async e=>{e.preventDefault();setBusy(true);setError('');setSuccess('');try{const {data}=await api.patch('auth/me/',form);onUpdated(data);setSuccess('Profile details saved.')}catch(e){setError(e.response?.data?.detail||'Unable to save profile details.')}finally{setBusy(false)}}
-  const exportData=async()=>{setError('');try{const {data}=await api.get('auth/me/export/');const url=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));const link=document.createElement('a');link.href=url;link.download='facultyadvance-personal-data.json';link.click();URL.revokeObjectURL(url)}catch{setError('Unable to export your data right now.')}}
-  return <><PageIntro title="My profile" description="Update your contact details and review your institution-managed faculty information." action={<button className="secondary-btn" onClick={exportData}>Export my data</button>} />{error&&<div className="alert error" role="alert">{error}</div>}{success&&<div className="alert success" role="status">{success}</div>}<form className="panel activity-form" onSubmit={submit}><div className="panel-heading"><div><h3>Personal details</h3><p>Your name and contact details are used in appraisal reports and notifications.</p></div><UserRound size={20}/></div><div className="form-grid"><label>First name<input name="first_name" value={form.first_name} onChange={change} required maxLength="150"/></label><label>Last name<input name="last_name" value={form.last_name} onChange={change} required maxLength="150"/></label></div><label>Official email<input name="email" type="email" value={form.email} onChange={change} required maxLength="254"/></label><label>Phone<input name="phone" type="tel" value={form.phone} onChange={change} maxLength="20"/></label><label>Google Scholar profile URL (optional)<input name="google_scholar_url" type="url" value={form.google_scholar_url} onChange={change} placeholder="https://scholar.google.com/citations?user=YOUR_ID"/><small className="hint">Saved as a manual reconciliation reference; FacultyAdvance does not scrape this page.</small></label><div className="form-grid"><label>Employee code<input value={user.employee_code||'Not assigned'} readOnly/></label><label>Department<input value={user.department||'Not assigned'} readOnly/></label></div><label>Designation<input value={user.designation||'Not assigned'} readOnly/></label><div className="form-actions"><button className="primary-btn" disabled={busy}>{busy?'Saving…':'Save profile'}</button></div></form></>
+  const buildForm=u=>({
+    first_name:u?.first_name||'',
+    last_name:u?.last_name||'',
+    email:u?.email||'',
+    phone:u?.phone||'',
+    orcid_id:u?.orcid_id||'',
+    google_scholar_url:u?.google_scholar_url||'',
+  })
+  const [profile,setProfile]=useState(user)
+  const [form,setForm]=useState(()=>buildForm(user))
+  const [fieldErrors,setFieldErrors]=useState({})
+  const [busy,setBusy]=useState(false)
+  const [reloading,setReloading]=useState(false)
+  const [error,setError]=useState('')
+  const [success,setSuccess]=useState('')
+
+  const reloadProfile=async(showNotice=false)=>{
+    setReloading(true)
+    if(showNotice){setError('');setSuccess('');setFieldErrors({})}
+    try{
+      const {data}=await api.get('auth/me/')
+      setProfile(data)
+      setForm(buildForm(data))
+      onUpdated(data)
+      if(showNotice)setSuccess('Persisted profile information reloaded.')
+    }catch(e){
+      if(showNotice)setError(apiErrorMessage(e,'Unable to reload profile information.'))
+    }finally{
+      setReloading(false)
+    }
+  }
+
+  useEffect(()=>{reloadProfile(false)},[])
+
+  const change=e=>{
+    const {name,value}=e.target
+    setForm(current=>({...current,[name]:value}))
+    if(fieldErrors[name])setFieldErrors(current=>({...current,[name]:''}))
+  }
+
+  const resetChanges=()=>{
+    setForm(buildForm(profile))
+    setFieldErrors({})
+    setError('')
+    setSuccess('')
+  }
+
+  const isDirty=['first_name','last_name','email','phone','orcid_id','google_scholar_url'].some(
+    key=>(form[key]||'')!==(buildForm(profile)[key]||'')
+  )
+
+  const extractFieldErrors=err=>{
+    const data=err.response?.data
+    if(!data||typeof data!=='object')return {}
+    const next={}
+    for(const [field,val] of Object.entries(data)){
+      if(field==='detail')continue
+      const list=Array.isArray(val)?val:[val]
+      next[field]=list.map(item=>typeof item==='string'?item:JSON.stringify(item)).join(' ')
+    }
+    return next
+  }
+
+  const submit=async e=>{
+    e.preventDefault()
+    setBusy(true);setError('');setSuccess('');setFieldErrors({})
+    const previousEmail=(profile.email||'').trim().toLowerCase()
+    const payload={
+      first_name:form.first_name.trim(),
+      last_name:form.last_name.trim(),
+      email:form.email.trim(),
+      phone:form.phone.trim(),
+      orcid_id:form.orcid_id.trim()||null,
+      google_scholar_url:form.google_scholar_url.trim(),
+    }
+    try{
+      const patchRes=await api.patch('auth/me/',payload)
+      let persisted=patchRes.data
+      try{
+        const freshRes=await api.get('auth/me/')
+        persisted=freshRes.data
+      }catch{}
+      setProfile(persisted)
+      setForm(buildForm(persisted))
+      onUpdated(persisted)
+      const emailChanged=previousEmail&&persisted.email?.toLowerCase()!==previousEmail
+      setSuccess(
+        emailChanged
+          ?'Profile details saved. Check your inbox to verify your updated email address.'
+          :'Profile details saved.'
+      )
+    }catch(e){
+      setFieldErrors(extractFieldErrors(e))
+      setError(apiErrorMessage(e,'Unable to save profile details.'))
+    }finally{
+      setBusy(false)
+    }
+  }
+
+  const exportData=async()=>{
+    setError('')
+    try{
+      const {data}=await api.get('auth/me/export/')
+      const url=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}))
+      const link=document.createElement('a')
+      link.href=url
+      link.download='facultyadvance-personal-data.json'
+      link.click()
+      URL.revokeObjectURL(url)
+    }catch{
+      setError('Unable to export your data right now.')
+    }
+  }
+
+  return <>
+    <PageIntro
+      title="My profile"
+      description="Manage your contact details and researcher identifiers, and review your institution-managed faculty record."
+      action={<div className="inline-actions"><button type="button" className="secondary-btn" onClick={()=>reloadProfile(true)} disabled={busy||reloading}><RefreshCw size={15}/> {reloading?'Reloading…':'Reload profile'}</button><button type="button" className="secondary-btn" onClick={exportData} disabled={busy}>Export my data</button></div>}
+    />
+    {error&&<div className="alert error" role="alert">{error}</div>}
+    {success&&<div className="alert success" role="status">{success}</div>}
+    <form className="panel activity-form" onSubmit={submit} noValidate>
+      <div className="panel-heading">
+        <div>
+          <h3>Personal & contact details</h3>
+          <p>Your name and contact details are used in appraisal reports and workflow notifications.</p>
+        </div>
+        <UserRound size={20}/>
+      </div>
+      <div className="form-grid">
+        <label>First name
+          <input name="first_name" value={form.first_name} onChange={change} required maxLength="150" aria-invalid={Boolean(fieldErrors.first_name)}/>
+          {fieldErrors.first_name&&<small className="field-error">{fieldErrors.first_name}</small>}
+        </label>
+        <label>Last name
+          <input name="last_name" value={form.last_name} onChange={change} required maxLength="150" aria-invalid={Boolean(fieldErrors.last_name)}/>
+          {fieldErrors.last_name&&<small className="field-error">{fieldErrors.last_name}</small>}
+        </label>
+      </div>
+      <div className="form-grid">
+        <label>Official email
+          <input name="email" type="email" value={form.email} onChange={change} required maxLength="254" aria-invalid={Boolean(fieldErrors.email)}/>
+          {fieldErrors.email?<small className="field-error">{fieldErrors.email}</small>:<small className="hint">{profile.email_verified===false?'Email verification pending.':'Verified account email. Updating it requires re-verification.'}</small>}
+        </label>
+        <label>Phone (optional)
+          <input name="phone" type="tel" value={form.phone} onChange={change} maxLength="20" placeholder="+91 98765 43210" aria-invalid={Boolean(fieldErrors.phone)}/>
+          {fieldErrors.phone&&<small className="field-error">{fieldErrors.phone}</small>}
+        </label>
+      </div>
+      <div className="panel-heading" style={{marginTop:'18px'}}>
+        <div>
+          <h3>Scholarly & professional identifiers</h3>
+          <p>Optional public identifiers linked to your academic profile for publication discovery and reference.</p>
+        </div>
+        <BookOpen size={19}/>
+      </div>
+      <div className="form-grid">
+        <label>ORCID iD (optional)
+          <input name="orcid_id" value={form.orcid_id} onChange={change} maxLength="19" placeholder="0000-0002-1825-0097" aria-invalid={Boolean(fieldErrors.orcid_id)}/>
+          {fieldErrors.orcid_id?<small className="field-error">{fieldErrors.orcid_id}</small>:<small className="hint">16-digit identifier (for example, 0000-0002-1825-0097). Clear to unlink.</small>}
+        </label>
+        <label>Google Scholar profile URL (optional)
+          <input name="google_scholar_url" type="url" value={form.google_scholar_url} onChange={change} placeholder="https://scholar.google.com/citations?user=YOUR_ID" aria-invalid={Boolean(fieldErrors.google_scholar_url)}/>
+          {fieldErrors.google_scholar_url?<small className="field-error">{fieldErrors.google_scholar_url}</small>:<small className="hint">Saved as a manual reconciliation reference; FacultyAdvance does not scrape this page.</small>}
+        </label>
+      </div>
+      <div className="form-actions">
+        <button type="button" className="secondary-btn" onClick={resetChanges} disabled={busy||reloading||!isDirty}>Reset changes</button>
+        <button type="submit" className="primary-btn" disabled={busy||reloading}>{busy?'Saving…':'Save profile'}</button>
+      </div>
+    </form>
+    <section className="panel activity-form" aria-label="Institution-managed details">
+      <div className="panel-heading">
+        <div>
+          <h3>Institution-managed details</h3>
+          <p>Controlled by university administration. Role, department, employee code and designation cannot be modified by faculty.</p>
+        </div>
+        <ShieldCheck size={20}/>
+      </div>
+      <div className="form-grid">
+        <label>Username<input className="readonly-input" value={profile.username||'—'} readOnly/></label>
+        <label>Account role<input className="readonly-input" value={roleLabel[profile.role]||profile.role||'—'} readOnly/></label>
+      </div>
+      <div className="form-grid">
+        <label>Employee code<input className="readonly-input" value={profile.employee_code||'Not assigned'} readOnly/></label>
+        <label>Department<input className="readonly-input" value={profile.department||'Not assigned'} readOnly/></label>
+      </div>
+      <label>Designation<input className="readonly-input" value={profile.designation||'Not assigned'} readOnly/></label>
+    </section>
+  </>
 }
 
 function CriteriaManagement(){
