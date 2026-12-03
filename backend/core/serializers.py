@@ -327,6 +327,97 @@ class SubmissionSerializer(serializers.ModelSerializer):
         read_only_fields = ["faculty", "policy", "status", "total_score", "score_snapshot", "snapshots", "submitted_at", "updated_at"]
 
 class NotificationSerializer(serializers.ModelSerializer):
+    notification_type = serializers.SerializerMethodField()
+    type_label = serializers.SerializerMethodField()
+    reference_type = serializers.SerializerMethodField()
+    reference_id = serializers.SerializerMethodField()
+    target_path = serializers.SerializerMethodField()
+    target_label = serializers.SerializerMethodField()
+
     class Meta:
         model = Notification
-        fields = ["id", "message", "is_read", "created_at"]
+        fields = [
+            "id",
+            "notification_type",
+            "type_label",
+            "message",
+            "is_read",
+            "created_at",
+            "reference_type",
+            "reference_id",
+            "target_path",
+            "target_label",
+        ]
+        read_only_fields = fields
+
+    def _resolved_type(self, obj):
+        explicit = obj.notification_type or Notification.Type.GENERAL
+        if explicit != Notification.Type.GENERAL:
+            label = dict(Notification.Type.choices).get(explicit, "General update")
+            return explicit, label
+        text = obj.message or ""
+        if text.startswith('Your activity "'):
+            return Notification.Type.ACTIVITY_VERIFICATION, dict(Notification.Type.choices)[Notification.Type.ACTIVITY_VERIFICATION]
+        if "submitted an appraisal" in text:
+            return Notification.Type.REVIEW_PENDING, dict(Notification.Type.choices)[Notification.Type.REVIEW_PENDING]
+        if text.startswith("Your appraisal for "):
+            return Notification.Type.APPRAISAL_SUBMITTED, dict(Notification.Type.choices)[Notification.Type.APPRAISAL_SUBMITTED]
+        if text.startswith("Your appraisal status changed"):
+            return Notification.Type.APPRAISAL_REVIEW, dict(Notification.Type.choices)[Notification.Type.APPRAISAL_REVIEW]
+        return Notification.Type.GENERAL, dict(Notification.Type.choices)[Notification.Type.GENERAL]
+
+    def _resolved_reference(self, obj):
+        recipient = obj.user
+        if obj.activity_id and obj.activity is not None:
+            activity = obj.activity
+            if (
+                (recipient.role == "FACULTY" and activity.faculty_id == recipient.pk)
+                or recipient.role == "ADMIN"
+                or recipient.is_superuser
+                or (recipient.role == "HOD" and activity.faculty.department == recipient.department)
+            ):
+                return (
+                    "activity",
+                    activity.pk,
+                    f"/activities?activity={activity.pk}",
+                    "View activity",
+                )
+        if obj.submission_id and obj.submission is not None:
+            submission = obj.submission
+            if recipient.role == "FACULTY" and submission.faculty_id == recipient.pk:
+                return (
+                    "submission",
+                    submission.pk,
+                    f"/appraisal?submission={submission.pk}",
+                    "View appraisal",
+                )
+            if (
+                recipient.role == "ADMIN"
+                or recipient.is_superuser
+                or (recipient.role == "HOD" and submission.faculty.department == recipient.department)
+            ):
+                return (
+                    "submission",
+                    submission.pk,
+                    f"/reviews?submission={submission.pk}",
+                    "Review submission",
+                )
+        return None, None, None, None
+
+    def get_notification_type(self, obj):
+        return self._resolved_type(obj)[0]
+
+    def get_type_label(self, obj):
+        return self._resolved_type(obj)[1]
+
+    def get_reference_type(self, obj):
+        return self._resolved_reference(obj)[0]
+
+    def get_reference_id(self, obj):
+        return self._resolved_reference(obj)[1]
+
+    def get_target_path(self, obj):
+        return self._resolved_reference(obj)[2]
+
+    def get_target_label(self, obj):
+        return self._resolved_reference(obj)[3]

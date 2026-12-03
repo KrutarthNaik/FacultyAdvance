@@ -421,4 +421,137 @@ describe('sign-in experience', () => {
       URL.revokeObjectURL = originalRevokeObjectURL
     }
   })
+
+  it('displays the notification center from dashboard, shows types/timestamps/links, and marks notifications read', async () => {
+    localStorage.setItem('access_token', 'faculty-token')
+    window.history.replaceState({}, '', '/')
+
+    let notifications = [
+      {
+        id: 501,
+        notification_type: 'ACTIVITY_VERIFICATION',
+        type_label: 'Activity verification',
+        message: 'Your activity "AI Conference Paper" was marked verified.',
+        is_read: false,
+        created_at: '2026-12-03T14:30:00Z',
+        reference_type: 'activity',
+        reference_id: 41,
+        target_path: '/activities?activity=41',
+        target_label: 'View activity',
+      },
+      {
+        id: 502,
+        notification_type: 'APPRAISAL_REVIEW',
+        type_label: 'Appraisal decision',
+        message: 'Your appraisal status changed to revision. Add workshop certificate.',
+        is_read: false,
+        created_at: '2026-12-03T15:00:00Z',
+        reference_type: 'submission',
+        reference_id: 9,
+        target_path: '/appraisal?submission=9',
+        target_label: 'View appraisal',
+      },
+      {
+        id: 503,
+        notification_type: 'GENERAL',
+        type_label: 'General update',
+        message: 'Welcome to the new academic cycle.',
+        is_read: true,
+        created_at: '2026-12-01T09:00:00Z',
+        reference_type: null,
+        reference_id: null,
+        target_path: null,
+        target_label: null,
+      },
+    ]
+
+    api.get.mockImplementation((url, config) => {
+      if (url === 'auth/me/') {
+        return Promise.resolve({ data: { id: 3, username: 'faculty', role: 'FACULTY', first_name: 'Aarav' } })
+      }
+      if (url === 'dashboard/') {
+        return Promise.resolve({
+          data: {
+            role: 'FACULTY',
+            activity_count: 2,
+            verified_activities: 1,
+            publication_count: 1,
+            project_count: 0,
+            latest_submission: { status: 'REVISION' },
+            score: { total_score: '10.00' },
+          },
+        })
+      }
+      if (url === 'notifications/') {
+        const filterParam = config?.params?.is_read
+        const results = filterParam === 'false'
+          ? notifications.filter((item) => !item.is_read)
+          : filterParam === 'true'
+            ? notifications.filter((item) => item.is_read)
+            : [...notifications]
+        return Promise.resolve({
+          data: {
+            count: results.length,
+            next: null,
+            previous: null,
+            unread_count: notifications.filter((item) => !item.is_read).length,
+            results,
+          },
+        })
+      }
+      return Promise.reject(new Error(`Unexpected GET ${url}`))
+    })
+
+    api.post.mockImplementation((url) => {
+      if (url === 'notifications/501/mark_read/') {
+        notifications = notifications.map((item) => (item.id === 501 ? { ...item, is_read: true } : item))
+        const updated = notifications.find((item) => item.id === 501)
+        return Promise.resolve({
+          data: { ...updated, unread_count: notifications.filter((item) => !item.is_read).length },
+        })
+      }
+      if (url === 'notifications/mark_all_read/') {
+        notifications = notifications.map((item) => ({ ...item, is_read: true }))
+        return Promise.resolve({ data: { detail: 'All notifications marked as read.', unread_count: 0 } })
+      }
+      return Promise.reject(new Error(`Unexpected POST ${url}`))
+    })
+
+    const user = userEvent.setup()
+    render(<BrowserRouter><App /></BrowserRouter>)
+
+    // Accessible from main dashboard header with unread count (2 unread)
+    const bellBtn = await screen.findByRole('button', { name: 'Notification center (2 unread)' })
+    expect(bellBtn).toBeVisible()
+    expect(await screen.findByText('Recent notifications')).toBeVisible()
+
+    // Open topbar popover and navigate to full Notification center
+    await user.click(bellBtn)
+    const popover = await screen.findByRole('dialog', { name: 'Notification center' })
+    expect(popover).toBeVisible()
+    await user.click(screen.getByRole('link', { name: /Open all notifications/i }))
+
+    expect(await screen.findByRole('heading', { name: 'Notification center', level: 2 })).toBeVisible()
+    expect(screen.getByText('Activity verification')).toBeVisible()
+    expect(screen.getByText('Appraisal decision')).toBeVisible()
+    expect(screen.getByText('General update')).toBeVisible()
+
+    // Valid references render links; null reference omits link
+    expect(screen.getByRole('link', { name: /View activity/i })).toHaveAttribute('href', '/activities?activity=41')
+    expect(screen.getByRole('link', { name: /View appraisal/i })).toHaveAttribute('href', '/appraisal?submission=9')
+    expect(screen.getAllByRole('link', { name: /View activity|View appraisal/i })).toHaveLength(2)
+
+    // Mark one notification as read -> unread count updates from 2 to 1
+    const markReadButtons = screen.getAllByRole('button', { name: 'Mark as read' })
+    expect(markReadButtons).toHaveLength(2)
+    await user.click(markReadButtons[0])
+    await waitFor(() => expect(api.post).toHaveBeenCalledWith('notifications/501/mark_read/'))
+    expect(await screen.findByRole('button', { name: 'Notification center (1 unread)' })).toBeVisible()
+
+    // Mark all remaining notifications as read -> unread count drops to 0
+    await user.click(screen.getByRole('button', { name: /Mark all read \(1\)/i }))
+    await waitFor(() => expect(api.post).toHaveBeenCalledWith('notifications/mark_all_read/'))
+    expect(await screen.findByRole('button', { name: 'Notification center' })).toBeVisible()
+    expect(screen.queryByRole('button', { name: 'Mark as read' })).not.toBeInTheDocument()
+  })
 })

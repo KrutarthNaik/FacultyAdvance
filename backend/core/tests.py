@@ -352,11 +352,111 @@ class NotificationWorkflowTests(APITestCase):
         response = self.client.post("/api/notifications/mark_all_read/")
 
         self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["unread_count"], 0)
         for notification in own_notifications:
             notification.refresh_from_db()
             self.assertTrue(notification.is_read)
         other_notification.refresh_from_db()
         self.assertFalse(other_notification.is_read)
+
+    def test_notification_authorization_isolates_users_and_marks_individual_read(self):
+        own_unread = Notification.objects.create(user=self.faculty, message="Faculty unread notice")
+        own_read = Notification.objects.create(user=self.faculty, message="Faculty read notice", is_read=True)
+        other_notice = Notification.objects.create(user=self.hod, message="HOD private notice")
+
+        # Unauthenticated requests are rejected
+        self.assertEqual(self.client.get("/api/notifications/").status_code, 401)
+        self.assertEqual(self.client.get(f"/api/notifications/{own_unread.pk}/").status_code, 401)
+        self.assertEqual(self.client.post(f"/api/notifications/{own_unread.pk}/mark_read/").status_code, 401)
+        self.assertEqual(self.client.post("/api/notifications/mark_all_read/").status_code, 401)
+
+        self.client.force_authenticate(self.faculty)
+
+        # List returns only authenticated user's notifications + total unread_count
+        list_res = self.client.get("/api/notifications/")
+        self.assertEqual(list_res.status_code, 200)
+        self.assertEqual(list_res.data["unread_count"], 1)
+        returned_ids = [item["id"] for item in list_res.data["results"]]
+        self.assertEqual(set(returned_ids), {own_unread.pk, own_read.pk})
+        self.assertNotIn(other_notice.pk, returned_ids)
+
+        # Read/unread filter works while keeping total unread_count accurate
+        unread_filter_res = self.client.get("/api/notifications/", {"is_read": "false"})
+        self.assertEqual(unread_filter_res.status_code, 200)
+        self.assertEqual([item["id"] for item in unread_filter_res.data["results"]], [own_unread.pk])
+        self.assertEqual(unread_filter_res.data["unread_count"], 1)
+
+        # Cannot retrieve or mark_read another user's notification
+        self.assertEqual(self.client.get(f"/api/notifications/{other_notice.pk}/").status_code, 404)
+        self.assertEqual(self.client.post(f"/api/notifications/{other_notice.pk}/mark_read/").status_code, 404)
+        other_notice.refresh_from_db()
+        self.assertFalse(other_notice.is_read)
+
+        # Mark individual own notification as read
+        mark_res = self.client.post(f"/api/notifications/{own_unread.pk}/mark_read/")
+        self.assertEqual(mark_res.status_code, 200)
+        self.assertTrue(mark_res.data["is_read"])
+        self.assertEqual(mark_res.data["unread_count"], 0)
+        own_unread.refresh_from_db()
+        self.assertTrue(own_unread.is_read)
+
+    def test_workflow_notifications_include_types_and_valid_references(self):
+        activity = Activity.objects.create(
+            faculty=self.faculty,
+            category=Activity.Category.PUBLICATION,
+            title="Linked Journal Article",
+            activity_date=date(2026, 5, 10),
+        )
+        self.client.force_authenticate(self.hod)
+        verify_res = self.client.post(
+            f"/api/activities/{activity.pk}/verify/",
+            {"verification_status": "VERIFIED"},
+            format="json",
+        )
+        self.assertEqual(verify_res.status_code, 200)
+
+        self.client.force_authenticate(self.faculty)
+        faculty_list = self.client.get("/api/notifications/").data["results"]
+        self.assertEqual(len(faculty_list), 1)
+        act_notif = faculty_list[0]
+        self.assertEqual(act_notif["notification_type"], Notification.Type.ACTIVITY_VERIFICATION)
+        self.assertEqual(act_notif["type_label"], "Activity verification")
+        self.assertEqual(act_notif["reference_type"], "activity")
+        self.assertEqual(act_notif["reference_id"], activity.pk)
+        self.assertEqual(act_notif["target_path"], f"/activities?activity={activity.pk}")
+
+        # If the referenced activity is deleted before submission, target_path clears cleanly
+        activity.delete()
+        refreshed = self.client.get(f"/api/notifications/{act_notif['id']}/").data
+        self.assertIsNone(refreshed["reference_id"])
+        self.assertIsNone(refreshed["target_path"])
+
+        # Submit appraisal and verify submission references for faculty and HOD, then review
+        sub_res = self.client.post(
+            "/api/submissions/submit/",
+            {"faculty_statement": "Ready for review"},
+            format="json",
+        )
+        self.assertEqual(sub_res.status_code, 201)
+        submission_id = sub_res.data["id"]
+
+        self.client.force_authenticate(self.hod)
+        hod_notifs = self.client.get("/api/notifications/").data["results"]
+        self.assertEqual(hod_notifs[0]["notification_type"], Notification.Type.REVIEW_PENDING)
+        self.assertEqual(hod_notifs[0]["target_path"], f"/reviews?submission={submission_id}")
+
+        review_res = self.client.post(
+            f"/api/submissions/{submission_id}/review/",
+            {"decision": "APPROVED", "comments": "Strong academic record."},
+            format="json",
+        )
+        self.assertEqual(review_res.status_code, 200)
+
+        self.client.force_authenticate(self.faculty)
+        latest_faculty_notifs = self.client.get("/api/notifications/").data["results"]
+        self.assertEqual(latest_faculty_notifs[0]["notification_type"], Notification.Type.APPRAISAL_REVIEW)
+        self.assertEqual(latest_faculty_notifs[0]["type_label"], "Appraisal decision")
+        self.assertEqual(latest_faculty_notifs[0]["target_path"], f"/appraisal?submission={submission_id}")
 
     def test_profile_update_cannot_change_department_or_role(self):
         self.client.force_authenticate(self.hod)

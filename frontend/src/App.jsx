@@ -8,6 +8,34 @@ const categories = [
 ]
 const roleLabel = { FACULTY:'Faculty member', HOD:'HOD / Reviewer', ADMIN:'University administrator' }
 const fmtDate = (v) => v ? new Date(v).toLocaleDateString('en-IN') : '—'
+const fmtDateTime = (v) => {
+  if (!v) return '—'
+  const d = new Date(v)
+  if (Number.isNaN(d.getTime())) return '—'
+  return d.toLocaleString('en-IN', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })
+}
+const extractNotificationList = (payload) => Array.isArray(payload) ? payload : (Array.isArray(payload?.results) ? payload.results : [])
+const notificationTypeBadge = (n) => {
+  const code = n?.notification_type || 'GENERAL'
+  const toneMap = {
+    ACTIVITY_VERIFICATION: 'good',
+    APPRAISAL_SUBMITTED: 'info',
+    REVIEW_PENDING: 'warn',
+    APPRAISAL_REVIEW: 'orange',
+    GENERAL: 'neutral',
+  }
+  const fallbackLabelMap = {
+    ACTIVITY_VERIFICATION: 'Activity verification',
+    APPRAISAL_SUBMITTED: 'Appraisal submission',
+    REVIEW_PENDING: 'Review request',
+    APPRAISAL_REVIEW: 'Appraisal decision',
+    GENERAL: 'General update',
+  }
+  return {
+    label: n?.type_label || fallbackLabelMap[code] || 'General update',
+    cls: toneMap[code] || 'neutral',
+  }
+}
 const moneyOrScore = (v) => Number(v || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })
 const evidenceUploadMaxMb = Number(import.meta.env.VITE_EVIDENCE_UPLOAD_MAX_MB || 10)
 const allowedEvidenceMimeByExt = {
@@ -65,18 +93,78 @@ function Protected({ user, children }) { return user ? children : <Navigate to="
 function App() {
   const [user, setUser] = useState(null)
   const [loading, setLoading] = useState(true)
+  const [recentNotifications, setRecentNotifications] = useState([])
+  const [unreadCount, setUnreadCount] = useState(0)
+  const [notifBusy, setNotifBusy] = useState('')
+  const [notifVersion, setNotifVersion] = useState(0)
   const location = useLocation()
   const navigate = useNavigate()
   useEffect(() => {
     if (localStorage.getItem('access_token')) api.get('auth/me/').then(r => setUser(r.data)).catch(() => setUser(null)).finally(() => setLoading(false))
     else setLoading(false)
   }, [])
+  const refreshNotifications = async () => {
+    if (!localStorage.getItem('access_token')) return null
+    try {
+      const res = await api.get('notifications/')
+      const payload = res?.data
+      const list = extractNotificationList(payload)
+      const unread = typeof payload?.unread_count === 'number'
+        ? payload.unread_count
+        : list.filter(item => !item.is_read).length
+      setRecentNotifications(list)
+      setUnreadCount(unread)
+      return { list, unread, payload }
+    } catch {
+      return null
+    }
+  }
+  useEffect(() => {
+    if (user) {
+      refreshNotifications()
+    } else {
+      setRecentNotifications([])
+      setUnreadCount(0)
+    }
+  }, [user?.id, location.pathname])
+  const markNotificationRead = async (id) => {
+    setNotifBusy(String(id))
+    try {
+      const res = await api.post(`notifications/${id}/mark_read/`)
+      setRecentNotifications(current => current.map(item => item.id === id ? { ...item, ...(res?.data || {}), is_read: true } : item))
+      if (typeof res?.data?.unread_count === 'number') {
+        setUnreadCount(res.data.unread_count)
+      } else {
+        setUnreadCount(current => Math.max(0, current - 1))
+      }
+      setNotifVersion(v => v + 1)
+      return true
+    } finally {
+      setNotifBusy('')
+    }
+  }
+  const markAllNotificationsRead = async () => {
+    setNotifBusy('all')
+    try {
+      await api.post('notifications/mark_all_read/')
+      setRecentNotifications(current => current.map(item => ({ ...item, is_read: true })))
+      setUnreadCount(0)
+      setNotifVersion(v => v + 1)
+      return true
+    } finally {
+      setNotifBusy('')
+    }
+  }
+  const notifyWorkflowUpdated = () => {
+    refreshNotifications()
+    setNotifVersion(v => v + 1)
+  }
   const login = async (username, password) => {
     const { data } = await api.post('auth/token/', { username, password })
     localStorage.setItem('access_token', data.access); localStorage.setItem('refresh_token', data.refresh)
     const me = await api.get('auth/me/'); setUser(me.data); navigate('/')
   }
-  const logout = () => { localStorage.clear(); setUser(null); navigate('/login') }
+  const logout = () => { localStorage.clear(); setUser(null); setRecentNotifications([]); setUnreadCount(0); navigate('/login') }
   if (loading) return <div className="loading-screen">Loading FacultyAdvance…</div>
   if (!user) return <Routes><Route path="/register" element={<Register />} /><Route path="/reset-password" element={<PasswordRecovery />} /><Route path="/verify-email" element={<VerifyEmailPage />} /><Route path="/resend-verification" element={<ResendVerificationPage />} /><Route path="/sso/callback" element={<GoogleSSOCallback onLogin={setUser} />} /><Route path="*" element={<Login onLogin={login} />} /></Routes>
   const isReviewer = user.role !== 'FACULTY'
@@ -103,17 +191,17 @@ function App() {
     <aside className="sidebar">
       <div className="brand"><div className="brand-mark"><GraduationCap size={22}/></div><div><b>FacultyAdvance</b><span>Academic growth platform</span></div></div>
       <div className="workspace-label">WORKSPACE</div>
-      <nav>{links.map(item => <Link key={item.to} to={item.to} className={`nav-link ${location.pathname===item.to?'active':''}`}><item.icon size={18}/>{item.label}</Link>)}</nav>
+      <nav>{links.map(item => <Link key={item.to} to={item.to} className={`nav-link ${location.pathname===item.to?'active':''}`}><item.icon size={18}/><span>{item.label}</span>{item.to==='/notifications'&&unreadCount>0&&<span className="sidebar-badge" aria-hidden="true">{unreadCount>99?'99+':unreadCount}</span>}</Link>)}</nav>
       <div className="sidebar-bottom"><div className="mini-profile"><div className="avatar">{(user.first_name || user.username).slice(0,1).toUpperCase()}</div><div className="profile-text"><b>{user.first_name} {user.last_name}</b><span>{roleLabel[user.role]}</span></div><button className="icon-button" onClick={logout} title="Sign out"><LogOut size={17}/></button></div></div>
     </aside>
-    <main className="main-area"><header className="topbar"><div><span className="eyebrow">UNIVERSITY FACULTY PORTAL</span><h1>{links.find(x=>x.to===location.pathname)?.label || 'FacultyAdvance'}</h1></div><div className="topbar-right"><span className="role-pill">{roleLabel[user.role]}</span><div className="avatar small">{(user.first_name || user.username).slice(0,1).toUpperCase()}</div></div></header>
+    <main className="main-area"><header className="topbar"><div><span className="eyebrow">UNIVERSITY FACULTY PORTAL</span><h1>{links.find(x=>x.to===location.pathname)?.label || 'FacultyAdvance'}</h1></div><div className="topbar-right"><NotificationCenterMenu items={recentNotifications} unreadCount={unreadCount} busy={notifBusy} onRefresh={refreshNotifications} onMarkRead={markNotificationRead} onMarkAllRead={markAllNotificationsRead}/><span className="role-pill">{roleLabel[user.role]}</span><div className="avatar small">{(user.first_name || user.username).slice(0,1).toUpperCase()}</div></div></header>
       <div className="page-content"><Routes>
-        <Route path="/" element={<Dashboard user={user}/>} />
-        <Route path="/activities" element={<Activities user={user}/>} />
+        <Route path="/" element={<Dashboard user={user} notifications={recentNotifications} unreadCount={unreadCount} notifBusy={notifBusy} onMarkRead={markNotificationRead} onMarkAllRead={markAllNotificationsRead}/>} />
+        <Route path="/activities" element={<Activities user={user} onNotificationsChanged={notifyWorkflowUpdated}/>} />
         <Route path="/research" element={<Research user={user}/>} />
-        <Route path="/appraisal" element={<Appraisal user={user}/>} />
-        <Route path="/reviews" element={isReviewer ? <Reviews user={user}/> : <Navigate to="/" replace />} />
-        <Route path="/notifications" element={<NotificationsPage />} />
+        <Route path="/appraisal" element={<Appraisal user={user} onNotificationsChanged={notifyWorkflowUpdated}/>} />
+        <Route path="/reviews" element={isReviewer ? <Reviews user={user} onNotificationsChanged={notifyWorkflowUpdated}/> : <Navigate to="/" replace />} />
+        <Route path="/notifications" element={<NotificationsPage syncVersion={notifVersion} unreadTotal={unreadCount} onSyncParent={refreshNotifications} />} />
         <Route path="/profile" element={<Profile user={user} onUpdated={setUser} />} />
         <Route path="/criteria" element={user.role === 'ADMIN' ? <CriteriaManagement /> : <Navigate to="/" replace />} />
         <Route path="*" element={<Navigate to="/" replace />} />
@@ -161,29 +249,210 @@ function ResendVerificationPage(){
 
 function PageIntro({title,description,action}){return <div className="page-intro"><div><h2>{title}</h2><p>{description}</p></div>{action}</div>}
 function StatCard({label,value,caption,icon:Icon,tone='blue'}){return <div className="stat-card"><div className={`stat-icon ${tone}`}><Icon size={19}/></div><div><span>{label}</span><strong>{value ?? '—'}</strong><small>{caption}</small></div></div>}
-function Dashboard({user}){
- const [data,setData]=useState(null);const [error,setError]=useState('')
- useEffect(()=>{
-   Promise.all([
-     api.get('dashboard/'),
-     api.get('notifications/')
-   ]).then(([dashboardRes, notificationsRes]) => {
-     const notifications = notificationsRes.data.results || notificationsRes.data || []
-     setData({ ...dashboardRes.data, unreadNotifications: notifications.filter(item => !item.is_read).length })
-   }).catch(()=>setError('Could not load dashboard data.'))
- },[])
- const faculty=user.role==='FACULTY'
- return <><div className="welcome-banner"><div><span className="eyebrow light-text">YOUR ACADEMIC WORKSPACE</span><h2>Good to see you, {user.first_name || user.username}.</h2><p>{faculty?'Keep your academic contributions current and your appraisal ready.':'Review faculty contributions and keep the appraisal process moving.'}</p></div><div className="banner-art"><GraduationCap size={62}/></div></div>{error&&<div className="alert error">{error}</div>}{!data?<div className="loading-card">Loading dashboard…</div>:<><div className="stats-grid">{faculty?<><StatCard label="Activities recorded" value={data.activity_count} caption={`${data.verified_activities} verified`} icon={ActivityIcon}/><StatCard label="Publications" value={data.publication_count} caption="Research records" icon={BookOpen} tone="purple"/><StatCard label="Projects" value={data.project_count} caption="Academic projects" icon={BriefcaseBusiness} tone="orange"/><StatCard label="Indicative score" value={moneyOrScore(data.score?.total_score)} caption="Verified contributions only" icon={ChartNoAxesCombined} tone="green"/></>:<><StatCard label="Faculty members" value={data.faculty_count} caption="In your access scope" icon={GraduationCap}/><StatCard label="Submissions" value={data.submission_count} caption="Total appraisal records" icon={ClipboardList} tone="purple"/><StatCard label="Pending review" value={data.pending_count} caption="Awaiting a final decision" icon={ActivityIcon} tone="orange"/><StatCard label="Unread notifications" value={data.unreadNotifications} caption="Action items" icon={Bell} tone="green"/></>}</div><div className="content-grid"><section className="panel"><div className="panel-heading"><div><h3>{faculty?'Appraisal snapshot':'Review workflow'}</h3><p>{faculty?'A quick look at your current appraisal status.':'Submission status across your department or university.'}</p></div><ClipboardList size={20}/></div>{faculty?<><div className="status-row"><span>Latest submission</span><StatusBadge status={data.latest_submission?.status}/></div><div className="status-row"><span>Appraisal score</span><b>{moneyOrScore(data.score?.total_score)} points</b></div><div className="status-row"><span>Activities awaiting verification</span><b>{Math.max(0, data.activity_count-data.verified_activities)}</b></div><Link className="text-link" to="/appraisal">Open my appraisal <ChevronRight size={15}/></Link></>:<><div className="status-row"><span>All submissions</span><b>{data.submission_count}</b></div><div className="status-row"><span>Pending / in progress</span><b>{data.pending_count}</b></div><div className="status-row"><span>Approved</span><b>{data.approved_count}</b></div><Link className="text-link" to="/reviews">Open appraisal reviews <ChevronRight size={15}/></Link></>}</section><section className="panel info-panel"><div className="info-icon"><ShieldCheck size={22}/></div><h3>{faculty?'Keep your evidence up to date':'Evidence-led evaluation'}</h3><p>{faculty?'Attach a certificate, DOI or supporting document to each activity. Reviewers can only include verified activities in your appraisal score.':'Verify the evidence attached to faculty activity records before finalizing an appraisal decision.'}</p><Link to={faculty?'/activities':'/reviews'} className="secondary-btn">{faculty?'Manage activities':'Review submissions'} <ChevronRight size={16}/></Link></section></div></>}</>
+function NotificationCard({item,busy,onMarkRead,onNavigate,compact=false}){
+ const typeMeta=notificationTypeBadge(item)
+ const isUnread=!item.is_read
+ return <div className={`notification-item ${isUnread?'unread':'read'} ${compact?'compact':''}`}>
+  <div className="notification-main">
+   <div className="notification-meta">
+    <span className={`status-badge ${typeMeta.cls}`}>{typeMeta.label}</span>
+    <span className={`notif-state-pill ${isUnread?'unread':'read'}`}>{isUnread?'Unread':'Read'}</span>
+    <time className="notification-time" dateTime={item.created_at||''}>{fmtDateTime(item.created_at)}</time>
+   </div>
+   <p className="notification-message">{item.message}</p>
+   {item.target_path&&<Link className="text-link notification-link" to={item.target_path} onClick={onNavigate}>{item.target_label||'Open related record'} <ChevronRight size={14}/></Link>}
+  </div>
+  {isUnread&&onMarkRead&&<div className="notification-actions">
+   <button type="button" className={compact?'tiny-btn':'secondary-btn'} onClick={()=>onMarkRead(item.id)} disabled={Boolean(busy)}>{busy===String(item.id)?'Updating…':'Mark as read'}</button>
+  </div>}
+ </div>
 }
 
-function NotificationsPage(){
-  const [items,setItems]=useState([]);const [loading,setLoading]=useState(true);const [busy,setBusy]=useState('');const [error,setError]=useState('')
-  const load=async()=>{setLoading(true);setError('');try{const res=await api.get('notifications/');setItems(res.data.results||res.data||[])}catch{setError('Unable to load notifications. Please try again.')}finally{setLoading(false)}}
-  useEffect(()=>{load()},[])
-  const markRead=async id=>{setBusy(String(id));setError('');try{await api.post(`notifications/${id}/mark_read/`);setItems(current=>current.map(item=>item.id===id?{...item,is_read:true}:item))}catch{setError('Could not update this notification. Please try again.')}finally{setBusy('')}}
-  const markAllRead=async()=>{setBusy('all');setError('');try{await api.post('notifications/mark_all_read/');setItems(current=>current.map(item=>({...item,is_read:true})))}catch{setError('Could not mark notifications as read. Please try again.')}finally{setBusy('')}}
-  const unreadCount=items.filter(item=>!item.is_read).length
-  return <><PageIntro title="Notifications" description="Keep track of appraisal updates, verification decisions and review actions." action={<div className="inline-actions"><button className="secondary-btn" onClick={load} disabled={loading||Boolean(busy)}>Refresh</button>{unreadCount>0&&<button className="primary-btn" onClick={markAllRead} disabled={loading||Boolean(busy)}>{busy==='all'?'Updating…':`Mark all read (${unreadCount})`}</button>}</div>} />{error&&<div className="alert error" role="alert">{error}</div>}{loading?<div className="loading-card">Loading notifications…</div>:<div className="panel">{items.length===0?<EmptyState title="No notifications" description="You are all caught up for now."/>:<div className="notifications-list">{items.map(n=><div key={n.id} className={`notification-item ${n.is_read?'read':'unread'}`}><div><b>{n.message}</b><small>{fmtDate(n.created_at)}</small></div>{!n.is_read&&<button className="secondary-btn" onClick={()=>markRead(n.id)} disabled={Boolean(busy)}>{busy===String(n.id)?'Updating…':'Mark as read'}</button>}</div>)}</div>}</div>}</>
+function NotificationCenterMenu({items,unreadCount,busy,onRefresh,onMarkRead,onMarkAllRead}){
+ const [open,setOpen]=useState(false)
+ const [actionError,setActionError]=useState('')
+ const wrapRef=useRef(null)
+
+ useEffect(()=>{
+  if(!open)return
+  const onPointerDown=e=>{if(wrapRef.current&&!wrapRef.current.contains(e.target))setOpen(false)}
+  const onKeyDown=e=>{if(e.key==='Escape')setOpen(false)}
+  document.addEventListener('mousedown',onPointerDown)
+  document.addEventListener('keydown',onKeyDown)
+  return ()=>{
+   document.removeEventListener('mousedown',onPointerDown)
+   document.removeEventListener('keydown',onKeyDown)
+  }
+ },[open])
+
+ const toggle=()=>{
+  const next=!open
+  setOpen(next)
+  setActionError('')
+  if(next&&onRefresh)onRefresh()
+ }
+
+ const handleMarkRead=async id=>{
+  setActionError('')
+  try{await onMarkRead(id)}catch{setActionError('Could not update notification.')}
+ }
+
+ const handleMarkAll=async()=>{
+  setActionError('')
+  try{await onMarkAllRead()}catch{setActionError('Could not mark notifications as read.')}
+ }
+
+ return <div className="notif-menu-wrap" ref={wrapRef}>
+  <button type="button" className="icon-button notif-bell-btn" onClick={toggle} aria-label={unreadCount>0?`Notification center (${unreadCount} unread)`:'Notification center'} aria-expanded={open}>
+   <Bell size={18}/>
+   {unreadCount>0&&<span className="notif-badge">{unreadCount>99?'99+':unreadCount}</span>}
+  </button>
+  {open&&<div className="notif-popover" role="dialog" aria-label="Notification center">
+   <div className="notif-popover-head">
+    <div>
+     <b>Notification center</b>
+     <span>{unreadCount>0?`${unreadCount} unread`:'All caught up'}</span>
+    </div>
+    <div className="inline-actions">
+     <button type="button" className="icon-button" onClick={()=>onRefresh&&onRefresh()} title="Refresh notifications" aria-label="Refresh notifications"><RefreshCw size={14}/></button>
+     {unreadCount>0&&<button type="button" className="tiny-btn" onClick={handleMarkAll} disabled={Boolean(busy)}>{busy==='all'?'Updating…':'Mark all read'}</button>}
+    </div>
+   </div>
+   {actionError&&<div className="alert error" role="alert" style={{margin:'8px 12px 0'}}>{actionError}</div>}
+   <div className="notif-popover-body">
+    {items.length===0?<p className="notif-empty">No notifications right now.</p>:items.slice(0,6).map(n=><NotificationCard key={n.id} item={n} busy={busy} onMarkRead={handleMarkRead} onNavigate={()=>setOpen(false)} compact/>)}
+   </div>
+   <div className="notif-popover-foot">
+    <Link to="/notifications" className="text-link" onClick={()=>setOpen(false)}>Open all notifications <ChevronRight size={14}/></Link>
+   </div>
+  </div>}
+ </div>
+}
+
+function Dashboard({user,notifications=[],unreadCount=0,notifBusy='',onMarkRead,onMarkAllRead}){
+ const [data,setData]=useState(null);const [error,setError]=useState('');const [notifError,setNotifError]=useState('')
+ useEffect(()=>{
+   api.get('dashboard/')
+     .then((dashboardRes) => {
+       setData(dashboardRes.data)
+     }).catch(()=>setError('Could not load dashboard data.'))
+ },[])
+ const faculty=user.role==='FACULTY'
+ const handleMarkRead=async id=>{setNotifError('');try{await onMarkRead?.(id)}catch{setNotifError('Could not update this notification.')}}
+ const handleMarkAll=async()=>{setNotifError('');try{await onMarkAllRead?.()}catch{setNotifError('Could not mark notifications as read.')}}
+ return <><div className="welcome-banner"><div><span className="eyebrow light-text">YOUR ACADEMIC WORKSPACE</span><h2>Good to see you, {user.first_name || user.username}.</h2><p>{faculty?'Keep your academic contributions current and your appraisal ready.':'Review faculty contributions and keep the appraisal process moving.'}</p></div><div className="banner-art"><GraduationCap size={62}/></div></div>{error&&<div className="alert error">{error}</div>}{!data?<div className="loading-card">Loading dashboard…</div>:<><div className="stats-grid">{faculty?<><StatCard label="Activities recorded" value={data.activity_count} caption={`${data.verified_activities} verified`} icon={ActivityIcon}/><StatCard label="Publications" value={data.publication_count} caption="Research records" icon={BookOpen} tone="purple"/><StatCard label="Projects" value={data.project_count} caption="Academic projects" icon={BriefcaseBusiness} tone="orange"/><StatCard label="Indicative score" value={moneyOrScore(data.score?.total_score)} caption="Verified contributions only" icon={ChartNoAxesCombined} tone="green"/></>:<><StatCard label="Faculty members" value={data.faculty_count} caption="In your access scope" icon={GraduationCap}/><StatCard label="Submissions" value={data.submission_count} caption="Total appraisal records" icon={ClipboardList} tone="purple"/><StatCard label="Pending review" value={data.pending_count} caption="Awaiting a final decision" icon={ActivityIcon} tone="orange"/><StatCard label="Unread notifications" value={unreadCount} caption="Action items" icon={Bell} tone="green"/></>}</div><div className="content-grid"><section className="panel"><div className="panel-heading"><div><h3>{faculty?'Appraisal snapshot':'Review workflow'}</h3><p>{faculty?'A quick look at your current appraisal status.':'Submission status across your department or university.'}</p></div><ClipboardList size={20}/></div>{faculty?<><div className="status-row"><span>Latest submission</span><StatusBadge status={data.latest_submission?.status}/></div><div className="status-row"><span>Appraisal score</span><b>{moneyOrScore(data.score?.total_score)} points</b></div><div className="status-row"><span>Activities awaiting verification</span><b>{Math.max(0, data.activity_count-data.verified_activities)}</b></div><Link className="text-link" to="/appraisal">Open my appraisal <ChevronRight size={15}/></Link></>:<><div className="status-row"><span>All submissions</span><b>{data.submission_count}</b></div><div className="status-row"><span>Pending / in progress</span><b>{data.pending_count}</b></div><div className="status-row"><span>Approved</span><b>{data.approved_count}</b></div><Link className="text-link" to="/reviews">Open appraisal reviews <ChevronRight size={15}/></Link></>}</section><section className="panel info-panel"><div className="info-icon"><ShieldCheck size={22}/></div><h3>{faculty?'Keep your evidence up to date':'Evidence-led evaluation'}</h3><p>{faculty?'Attach a certificate, DOI or supporting document to each activity. Reviewers can only include verified activities in your appraisal score.':'Verify the evidence attached to faculty activity records before finalizing an appraisal decision.'}</p><Link to={faculty?'/activities':'/reviews'} className="secondary-btn">{faculty?'Manage activities':'Review submissions'} <ChevronRight size={16}/></Link></section></div><section className="panel dashboard-notifications"><div className="panel-heading"><div><h3>Recent notifications {unreadCount>0&&<span className="status-badge info" style={{marginLeft:'8px'}}>{unreadCount} unread</span>}</h3><p>Latest appraisal updates, verification decisions and review alerts for your account.</p></div><div className="inline-actions">{unreadCount>0&&<button type="button" className="secondary-btn" onClick={handleMarkAll} disabled={Boolean(notifBusy)}>{notifBusy==='all'?'Updating…':'Mark all read'}</button>}<Link to="/notifications" className="secondary-btn">Notification center <ChevronRight size={15}/></Link></div></div>{notifError&&<div className="alert error" role="alert">{notifError}</div>}{notifications.length===0?<p className="muted">No notifications yet. Workflow updates will appear here automatically.</p>:<div className="notifications-list">{notifications.slice(0,3).map(n=><NotificationCard key={n.id} item={n} busy={notifBusy} onMarkRead={handleMarkRead} compact/>)}</div>}</section></>}</>
+}
+
+function NotificationsPage({syncVersion=0,unreadTotal=0,onSyncParent}){
+  const [items,setItems]=useState([])
+  const [filterMode,setFilterMode]=useState('all')
+  const [page,setPage]=useState(1)
+  const [pageInfo,setPageInfo]=useState({count:0,next:null,previous:null})
+  const [unreadCount,setUnreadCount]=useState(unreadTotal)
+  const [loading,setLoading]=useState(true)
+  const [busy,setBusy]=useState('')
+  const [error,setError]=useState('')
+
+  const load=async(targetPage=page,targetFilter=filterMode)=>{
+    setLoading(true);setError('')
+    try{
+      const params={page:targetPage}
+      if(targetFilter==='unread')params.is_read='false'
+      else if(targetFilter==='read')params.is_read='true'
+      const res=await api.get('notifications/',{params})
+      const payload=res?.data
+      const list=extractNotificationList(payload)
+      setItems(list)
+      setPageInfo({
+        count:typeof payload?.count==='number'?payload.count:list.length,
+        next:payload?.next||null,
+        previous:payload?.previous||null,
+      })
+      const unread=typeof payload?.unread_count==='number'?payload.unread_count:list.filter(item=>!item.is_read).length
+      setUnreadCount(unread)
+    }catch{
+      setError('Unable to load notifications. Please try again.')
+    }finally{
+      setLoading(false)
+    }
+  }
+
+  useEffect(()=>{load(page,filterMode)},[page,filterMode,syncVersion])
+
+  const changeFilter=mode=>{
+    if(mode===filterMode)return
+    setFilterMode(mode)
+    setPage(1)
+  }
+
+  const refreshAll=async()=>{
+    await load(page,filterMode)
+    onSyncParent?.()
+  }
+
+  const markRead=async id=>{
+    setBusy(String(id));setError('')
+    try{
+      const res=await api.post(`notifications/${id}/mark_read/`)
+      if(filterMode==='unread'){
+        await load(page,filterMode)
+      }else{
+        setItems(current=>current.map(item=>item.id===id?{...item,...(res?.data||{}),is_read:true}:item))
+      }
+      if(typeof res?.data?.unread_count==='number')setUnreadCount(res.data.unread_count)
+      else setUnreadCount(current=>Math.max(0,current-1))
+      onSyncParent?.()
+    }catch{
+      setError('Could not update this notification. Please try again.')
+    }finally{
+      setBusy('')
+    }
+  }
+
+  const markAllRead=async()=>{
+    setBusy('all');setError('')
+    try{
+      await api.post('notifications/mark_all_read/')
+      if(filterMode==='unread'){
+        setItems([])
+        setPageInfo({count:0,next:null,previous:null})
+      }else{
+        setItems(current=>current.map(item=>({...item,is_read:true})))
+      }
+      setUnreadCount(0)
+      onSyncParent?.()
+    }catch{
+      setError('Could not mark notifications as read. Please try again.')
+    }finally{
+      setBusy('')
+    }
+  }
+
+  return <>
+    <PageIntro
+      title="Notification center"
+      description="Keep track of appraisal updates, verification decisions and review actions for your account."
+      action={<div className="inline-actions"><span className="status-badge info">{unreadCount} unread</span><button type="button" className="secondary-btn" onClick={refreshAll} disabled={loading||Boolean(busy)}><RefreshCw size={14}/> Refresh</button>{unreadCount>0&&<button type="button" className="primary-btn" onClick={markAllRead} disabled={loading||Boolean(busy)}><CheckCircle2 size={15}/> {busy==='all'?'Updating…':`Mark all read (${unreadCount})`}</button>}</div>}
+    />
+    <div className="notif-filter-bar" role="tablist" aria-label="Filter notifications">
+      <button type="button" role="tab" aria-selected={filterMode==='all'} className={`notif-filter-btn ${filterMode==='all'?'active':''}`} onClick={()=>changeFilter('all')}>All</button>
+      <button type="button" role="tab" aria-selected={filterMode==='unread'} className={`notif-filter-btn ${filterMode==='unread'?'active':''}`} onClick={()=>changeFilter('unread')}>Unread ({unreadCount})</button>
+      <button type="button" role="tab" aria-selected={filterMode==='read'} className={`notif-filter-btn ${filterMode==='read'?'active':''}`} onClick={()=>changeFilter('read')}>Read</button>
+    </div>
+    {error&&<div className="alert error" role="alert">{error}</div>}
+    {loading?<div className="loading-card">Loading notifications…</div>:<div className="panel">
+      {items.length===0?<EmptyState title={filterMode==='unread'?'No unread notifications':'No notifications'} description={filterMode==='unread'?'You have read all current notifications.':'You are all caught up for now.'}/>:<div className="notifications-list">
+        {items.map(n=><NotificationCard key={n.id} item={n} busy={busy} onMarkRead={markRead}/>)}
+      </div>}
+      {(pageInfo.previous||pageInfo.next)&&<div className="table-toolbar" style={{padding:'14px 0 0',marginTop:'12px',borderTop:'1px solid #eef2f5'}}>
+        <span className="hint">{pageInfo.count} notification(s) · page {page}</span>
+        <div className="inline-actions">
+          <button type="button" className="secondary-btn" disabled={!pageInfo.previous||loading} onClick={()=>setPage(p=>Math.max(1,p-1))}>Previous</button>
+          <button type="button" className="secondary-btn" disabled={!pageInfo.next||loading} onClick={()=>setPage(p=>p+1)}>Next</button>
+        </div>
+      </div>}
+    </div>}
+  </>
 }
 
 function Profile({user,onUpdated}){
@@ -391,7 +660,9 @@ function CriteriaManagement(){
   return <><PageIntro title="Appraisal policies" description="Create period-specific scoring drafts. Approved versions are immutable and recorded with each submission." action={<button className="primary-btn" onClick={createDraft} disabled={busy}><Plus size={16}/> New policy draft</button>} />{message&&<div className="alert success">{message}</div>}{error&&<div className="alert error" role="alert">{error}</div>}<div className="panel table-panel"><div className="table-toolbar"><div><h3>Policy versions</h3><p>Only approved policies contribute to appraisal scores.</p></div></div>{policies.length===0?<EmptyState title="No policies configured" description="Create and approve a scoring policy before faculty submit an appraisal."/>:<div className="table-wrap"><table><thead><tr><th>Period</th><th>Version</th><th>Status</th><th>Approved by</th><th>Action</th></tr></thead><tbody>{policies.map(policy=><tr key={policy.id}><td>{periods.find(item=>item.id===policy.period)?.name||`Period ${policy.period}`}</td><td>{policy.version}</td><td><StatusBadge status={policy.status}/></td><td>{policy.approved_by||'—'}</td><td><button className="secondary-btn" onClick={()=>openPolicy(policy)}>View / edit</button></td></tr>)}</tbody></table></div>}</div>{selected&&<div className="panel activity-form policy-editor"><div className="panel-heading"><div><h3>Period {selected.period} · Version {selected.version} · {selected.status}</h3><p>Rules are keyed by activity category; specify points_per_item and optionally max_points.</p></div></div><label>Policy rules (JSON)<textarea value={rulesText} onChange={e=>setRulesText(e.target.value)} rows="14" readOnly={selected.status!=='DRAFT'} spellCheck="false"/></label><div className="form-actions"><button className="secondary-btn" onClick={()=>setSelected(null)}>Close</button>{selected.status==='DRAFT'&&<><button className="secondary-btn" onClick={saveDraft} disabled={busy}>{busy?'Saving…':'Save draft'}</button><button className="primary-btn" onClick={approve} disabled={busy}>{busy?'Approving…':'Approve & lock'}</button></>}</div></div>}</>
 }
 
-function Activities({user}){
+function Activities({user,onNotificationsChanged}){
+ const location=useLocation()
+ const highlightedActivityId=Number(new URLSearchParams(location.search).get('activity')||0)
  const emptyForm=()=>({category:'PUBLICATION',title:'',description:'',activity_date:new Date().toISOString().slice(0,10),organizer:'',authors:'',journal_or_venue:'',doi:'',role_or_level:''})
  const [items,setItems]=useState([])
  const [show,setShow]=useState(false)
@@ -627,7 +898,7 @@ function Activities({user}){
   }
  }
 
- const verify=async(id,verification_status)=>{try{await api.post(`activities/${id}/verify/`,{verification_status});load()}catch{setError('Could not update verification status.')}}
+ const verify=async(id,verification_status)=>{try{await api.post(`activities/${id}/verify/`,{verification_status});await load();onNotificationsChanged?.()}catch{setError('Could not update verification status.')}}
 
  return <>
   <PageIntro
@@ -715,7 +986,7 @@ function Activities({user}){
   </form>}
   <div className="panel table-panel">
    <div className="table-toolbar"><div><h3>Activity history</h3><p>{items.length} record(s) found</p></div><span className="hint">Only verified activities contribute to the score.</span></div>
-   {items.length===0?<EmptyState title="No activities yet" description="Add your first research, teaching or academic activity."/>:<div className="table-wrap"><table><thead><tr><th>Activity</th><th>Category</th><th>Date</th><th>Evidence</th><th>Status</th><th>{user.role==='FACULTY'?'Actions':'Review'}</th></tr></thead><tbody>{items.map(a=>{const lockedRow=isItemLocked(a);return <tr key={a.id}><td><b>{a.title}</b><small>{a.doi||a.journal_or_venue||a.faculty_name||''}</small>{a.reviewer_note&&<small className="hint">Reviewer note: {a.reviewer_note}</small>}</td><td>{a.category_label}</td><td>{fmtDate(a.activity_date)}</td><td>{a.evidence?.length ? <EvidenceList evidenceList={a.evidence} onPreview={setPreviewItem} /> : '—'}</td><td><StatusBadge status={a.verification_status}/></td><td>{user.role==='FACULTY'?(lockedRow?<span className="status-badge neutral" title="Locked because an appraisal for this period has been submitted"><Lock size={11}/> Locked</span>:<div className="inline-actions"><button type="button" className="tiny-btn" onClick={()=>startEdit(a)} disabled={busy||deleting} aria-label={`Edit ${a.title}`}><Pencil size={11}/> Edit</button><button type="button" className="tiny-btn red" onClick={()=>requestDelete(a)} disabled={busy||deleting} aria-label={`Delete ${a.title}`}><Trash2 size={11}/> Delete</button></div>):<div className="inline-actions"><button className="tiny-btn green" onClick={()=>verify(a.id,'VERIFIED')}>Verify</button><button className="tiny-btn red" onClick={()=>verify(a.id,'REJECTED')}>Reject</button></div>}</td></tr>})}</tbody></table></div>}
+   {items.length===0?<EmptyState title="No activities yet" description="Add your first research, teaching or academic activity."/>:<div className="table-wrap"><table><thead><tr><th>Activity</th><th>Category</th><th>Date</th><th>Evidence</th><th>Status</th><th>{user.role==='FACULTY'?'Actions':'Review'}</th></tr></thead><tbody>{items.map(a=>{const lockedRow=isItemLocked(a);return <tr key={a.id} className={highlightedActivityId===a.id?'highlighted-row':''}><td><b>{a.title}</b><small>{a.doi||a.journal_or_venue||a.faculty_name||''}</small>{a.reviewer_note&&<small className="hint">Reviewer note: {a.reviewer_note}</small>}</td><td>{a.category_label}</td><td>{fmtDate(a.activity_date)}</td><td>{a.evidence?.length ? <EvidenceList evidenceList={a.evidence} onPreview={setPreviewItem} /> : '—'}</td><td><StatusBadge status={a.verification_status}/></td><td>{user.role==='FACULTY'?(lockedRow?<span className="status-badge neutral" title="Locked because an appraisal for this period has been submitted"><Lock size={11}/> Locked</span>:<div className="inline-actions"><button type="button" className="tiny-btn" onClick={()=>startEdit(a)} disabled={busy||deleting} aria-label={`Edit ${a.title}`}><Pencil size={11}/> Edit</button><button type="button" className="tiny-btn red" onClick={()=>requestDelete(a)} disabled={busy||deleting} aria-label={`Delete ${a.title}`}><Trash2 size={11}/> Delete</button></div>):<div className="inline-actions"><button className="tiny-btn green" onClick={()=>verify(a.id,'VERIFIED')}>Verify</button><button className="tiny-btn red" onClick={()=>verify(a.id,'REJECTED')}>Reject</button></div>}</td></tr>})}</tbody></table></div>}
   </div>
   {confirmDelete&&<div className="modal-backdrop" onMouseDown={e=>e.target===e.currentTarget&&!deleting&&setConfirmDelete(null)}>
    <div className="review-modal" role="dialog" aria-modal="true" aria-labelledby="delete-activity-heading" style={{maxWidth:'460px'}}>
@@ -788,7 +1059,9 @@ function Research({user}){
  return <><PageIntro title="Publication finder" description="Discover scholarly records through Crossref and link a public ORCID researcher profile."/>{isLocked&&<div className="alert info" role="status"><Lock size={16}/><span>Your appraisal has been submitted and is currently locked. Activities cannot be modified unless your HOD requests a revision.</span></div>}{user?.google_scholar_url&&<div className="notice-card"><BookOpen size={19}/><div><b>Google Scholar manual reference</b><p>Use your saved public profile to reconcile works manually; FacultyAdvance does not read it.</p><a href={user.google_scholar_url} target="_blank" rel="noreferrer">Open your Google Scholar profile</a></div></div>}<div className="panel search-panel"><form className="search-form" onSubmit={search}><div className="search-input"><Search size={18}/><input value={query} onChange={e=>setQuery(e.target.value)} placeholder="Search by paper title, author or keyword…" required/></div><button className="primary-btn" disabled={busy}>{busy?'Searching…':'Search Crossref'}</button></form><p className="hint">Crossref results are suggestions, not proof of authorship. Confirm each record and attach institutional evidence.</p></div>{error&&<div className="alert error">{error}</div>}{message&&<div className="alert success">{message}</div>}{results.length>0&&<div className="research-results">{results.map((r,i)=><div className="panel research-card" key={r.doi||i}><div className="research-type">CROSSREF RESULT</div><h3>{r.title||'Untitled record'}</h3><p>{r.authors||'Author information not listed'}</p><div className="research-meta"><span>{r.venue||'Venue not listed'}</span><span>DOI: {r.doi||'Not available'}</span></div><button className="secondary-btn" disabled={!r.doi||importing===r.doi||isLocked} title={isLocked?'Appraisal is locked. Activities cannot be imported.':''} onClick={()=>importDoi(r.doi)}>{isLocked?<><Lock size={14}/> Locked</>:(importing===r.doi?'Importing…':'Import to my activities')} <ChevronRight size={15}/></button></div>)}</div>}<div className="panel search-panel"><h3>Link your ORCID profile</h3><p className="hint">Search the public ORCID registry, then confirm the matching researcher. This links the identifier to your account; it does not import works or prove authorship.</p><form className="search-form" onSubmit={searchOrcid}><div className="search-input"><Search size={18}/><input value={orcidQuery} onChange={e=>setOrcidQuery(e.target.value)} placeholder="Search ORCID by name or identifier" required/></div><button className="primary-btn" disabled={orcidBusy}>{orcidBusy?'Searching…':'Search ORCID'}</button></form>{orcidError&&<div className="alert error" role="alert">{orcidError}</div>}{orcidProfile&&<div className="status-row"><b>{orcidProfile.display_name}</b><span>{orcidProfile.orcid_id}</span></div>}{orcidResults.map(item=><div className="status-row" key={item.orcid_id}><span>{item.display_name} · {item.orcid_id}</span><button className="secondary-btn" disabled={orcidBusy} onClick={()=>linkOrcid(item.orcid_id)}>Link profile</button></div>)}</div><div className="notice-card"><BookOpen size={19}/><div><b>Google Scholar records</b><p>This app does not scrape Google Scholar. Save your public profile URL in your profile settings, then use it as a manual reference while adding works through Crossref or the activity form. Attach evidence for each claim.</p></div></div></>
 }
 
-function Appraisal({user}){
+function Appraisal({user,onNotificationsChanged}){
+ const location=useLocation()
+ const highlightedSubmissionId=Number(new URLSearchParams(location.search).get('submission')||0)
  const [score,setScore]=useState(null);const [periods,setPeriods]=useState([]);const [subs,setSubs]=useState([]);const [statement,setStatement]=useState('');const [busy,setBusy]=useState(false);const [error,setError]=useState('');const [success,setSuccess]=useState('')
  const load=()=>Promise.all([api.get('score/').then(r=>setScore(r.data)),api.get('periods/').then(r=>setPeriods(r.data.results||r.data)),api.get('submissions/').then(r=>setSubs(r.data.results||r.data))]).catch(()=>setError('Could not load appraisal information.'))
  useEffect(()=>{load()},[])
@@ -802,22 +1075,39 @@ function Appraisal({user}){
   try{
    await api.post('submissions/submit/',{faculty_statement:statement})
    setSuccess(isRevision?'Your revised appraisal has been resubmitted for review.':'Your appraisal has been submitted for review.')
-   load()
+   await load()
+   onNotificationsChanged?.()
   }catch(e){
    setError(apiErrorMessage(e,'Submission failed.'))
   }finally{
    setBusy(false)
   }
  }
- const download=async id=>{try{const r=await api.get(`submissions/${id}/pdf/`,{responseType:'blob'});const url=URL.createObjectURL(r.data);const a=document.createElement('a');a.href=url;a.download=`faculty-appraisal-${id}.pdf`;a.click();URL.revokeObjectURL(url)}catch{setError('Could not download report.')}}
- return <><PageIntro title="My appraisal" description="Review your verified activity score, submit your annual appraisal and track review decisions."/>{error&&<div className="alert error">{error}</div>}{success&&<div className="alert success">{success}</div>}<div className="appraisal-summary"><div className="score-card"><span className="eyebrow light-text">CURRENT INDICATIVE SCORE</span><strong>{score?.policy?.configured?moneyOrScore(score.total_score):'—'}</strong><span>Points from verified activities</span><div className="score-foot">Final evaluation is subject to your institution's approved policy.</div></div><div className="panel score-breakdown"><div className="panel-heading"><div><h3>Score breakdown</h3><p>Only verified records are included.</p></div><ChartNoAxesCombined size={20}/></div>{score?.breakdown?.map(row=><div className="breakdown-row" key={row.category}><span>{row.label} <small>({row.verified_count} × {row.points_per_item})</small></span><b>{moneyOrScore(row.subtotal)}</b></div>)}</div></div>{score?.note&&<div className={`alert ${score.policy?.configured?'success':'error'} score-note`} role="status">{score.note}</div>}{isRevision&&<div className="alert warn" role="alert"><AlertCircle size={17}/><div><b>Revision Requested by Reviewer</b><p style={{margin:'4px 0 0'}}>Your reviewer requested changes. You may update activities for this appraisal period and submit your revisions below.</p>{activeSubmission?.reviews?.length>0&&activeSubmission.reviews[0].comments&&<p style={{margin:'6px 0 0',fontWeight:500,color:'#7a4805'}}><b>Reviewer note:</b> "{activeSubmission.reviews[0].comments}"</p>}</div></div>}{isLockedSubmission&&<div className="alert info" role="status"><Lock size={16}/><span>Your appraisal is currently <b>{activeSubmission.status.replace('_',' ').toLowerCase()}</b> and locked. Activities cannot be modified unless your reviewer requests a revision.</span></div>}{user.role==='FACULTY'&&(!activeSubmission||isRevision)&&<div className="panel submit-panel"><div><h3>{isRevision?'Resubmit revised appraisal':'Submit appraisal'}</h3><p>{isRevision?'Ensure your revised activities and supporting documents are accurate before resubmitting. Resubmitting will re-lock activities.':'Check that activities and supporting evidence are complete before submitting.'}</p><div className="period-info">Active appraisal period: <b>{activePeriod?.name||'No active period configured'}</b></div></div><label>Faculty statement / summary<textarea rows="3" value={statement} onChange={e=>setStatement(e.target.value)} placeholder="Summarize your key contributions or revisions made…"/></label><button className="primary-btn" onClick={submit} disabled={busy||!periods.some(p=>p.is_active)||!score?.policy?.configured}>{busy?'Submitting…':(isRevision?'Resubmit appraisal for review':'Submit for review')} <ChevronRight size={16}/></button></div>}<div className="panel table-panel"><div className="table-toolbar"><div><h3>Submission history</h3><p>Track your submitted appraisal reports.</p></div></div>{subs.length===0?<EmptyState title="No submissions yet" description="Your submitted appraisal forms will appear here."/>:<div className="table-wrap"><table><thead><tr><th>Appraisal period</th><th>Submitted</th><th>Score</th><th>Status</th><th>Review Feedback</th><th>Report</th></tr></thead><tbody>{subs.map(s=><tr key={s.id}><td><b>{s.period_name}</b></td><td>{fmtDate(s.submitted_at)}</td><td>{moneyOrScore(s.total_score)}</td><td><StatusBadge status={s.status}/></td><td>{s.reviews?.length?<div><small><b>{s.reviews[0].reviewer_name||'Reviewer'}</b> ({s.reviews[0].decision}):</small><small>{s.reviews[0].comments||'No comment'}</small></div>:'—'}</td><td><button className="download-btn" onClick={()=>download(s.id)}><ArrowDownToLine size={15}/> PDF</button></td></tr>)}</tbody></table></div>}</div></>
+ const download=async id=>{try{const r=await api.get(`submissions/${id}/pdf/`,{responseType:'blob'});const url=URL.createObjectURL(r.data);const a=document.createElement('a');a.href=url;a.download=`faculty-appraisal-${id}.pdf`;a.click();if(typeof URL.revokeObjectURL==='function')URL.revokeObjectURL(url)}catch{setError('Could not download report.')}}
+ return <><PageIntro title="My appraisal" description="Review your verified activity score, submit your annual appraisal and track review decisions."/>{error&&<div className="alert error">{error}</div>}{success&&<div className="alert success">{success}</div>}<div className="appraisal-summary"><div className="score-card"><span className="eyebrow light-text">CURRENT INDICATIVE SCORE</span><strong>{score?.policy?.configured?moneyOrScore(score.total_score):'—'}</strong><span>Points from verified activities</span><div className="score-foot">Final evaluation is subject to your institution's approved policy.</div></div><div className="panel score-breakdown"><div className="panel-heading"><div><h3>Score breakdown</h3><p>Only verified records are included.</p></div><ChartNoAxesCombined size={20}/></div>{score?.breakdown?.map(row=><div className="breakdown-row" key={row.category}><span>{row.label} <small>({row.verified_count} × {row.points_per_item})</small></span><b>{moneyOrScore(row.subtotal)}</b></div>)}</div></div>{score?.note&&<div className={`alert ${score.policy?.configured?'success':'error'} score-note`} role="status">{score.note}</div>}{isRevision&&<div className="alert warn" role="alert"><AlertCircle size={17}/><div><b>Revision Requested by Reviewer</b><p style={{margin:'4px 0 0'}}>Your reviewer requested changes. You may update activities for this appraisal period and submit your revisions below.</p>{activeSubmission?.reviews?.length>0&&activeSubmission.reviews[0].comments&&<p style={{margin:'6px 0 0',fontWeight:500,color:'#7a4805'}}><b>Reviewer note:</b> "{activeSubmission.reviews[0].comments}"</p>}</div></div>}{isLockedSubmission&&<div className="alert info" role="status"><Lock size={16}/><span>Your appraisal is currently <b>{activeSubmission.status.replace('_',' ').toLowerCase()}</b> and locked. Activities cannot be modified unless your reviewer requests a revision.</span></div>}{user.role==='FACULTY'&&(!activeSubmission||isRevision)&&<div className="panel submit-panel"><div><h3>{isRevision?'Resubmit revised appraisal':'Submit appraisal'}</h3><p>{isRevision?'Ensure your revised activities and supporting documents are accurate before resubmitting. Resubmitting will re-lock activities.':'Check that activities and supporting evidence are complete before submitting.'}</p><div className="period-info">Active appraisal period: <b>{activePeriod?.name||'No active period configured'}</b></div></div><label>Faculty statement / summary<textarea rows="3" value={statement} onChange={e=>setStatement(e.target.value)} placeholder="Summarize your key contributions or revisions made…"/></label><button className="primary-btn" onClick={submit} disabled={busy||!periods.some(p=>p.is_active)||!score?.policy?.configured}>{busy?'Submitting…':(isRevision?'Resubmit appraisal for review':'Submit for review')} <ChevronRight size={16}/></button></div>}<div className="panel table-panel"><div className="table-toolbar"><div><h3>Submission history</h3><p>Track your submitted appraisal reports.</p></div></div>{subs.length===0?<EmptyState title="No submissions yet" description="Your submitted appraisal forms will appear here."/>:<div className="table-wrap"><table><thead><tr><th>Appraisal period</th><th>Submitted</th><th>Score</th><th>Status</th><th>Review Feedback</th><th>Report</th></tr></thead><tbody>{subs.map(s=><tr key={s.id} className={highlightedSubmissionId===s.id?'highlighted-row':''}><td><b>{s.period_name}</b></td><td>{fmtDate(s.submitted_at)}</td><td>{moneyOrScore(s.total_score)}</td><td><StatusBadge status={s.status}/></td><td>{s.reviews?.length?<div><small><b>{s.reviews[0].reviewer_name||'Reviewer'}</b> ({s.reviews[0].decision}):</small><small>{s.reviews[0].comments||'No comment'}</small></div>:'—'}</td><td><button className="download-btn" onClick={()=>download(s.id)}><ArrowDownToLine size={15}/> PDF</button></td></tr>)}</tbody></table></div>}</div></>
 }
 
-function Reviews({user}){
+function Reviews({user,onNotificationsChanged}){
+ const location=useLocation()
+ const targetSubmissionId=Number(new URLSearchParams(location.search).get('submission')||0)
  const [subs,setSubs]=useState([]);const [selected,setSelected]=useState(null);const [activities,setActivities]=useState([]);const [comments,setComments]=useState('');const [busy,setBusy]=useState(false);const [error,setError]=useState('');const [sort,setSort]=useState('-submitted_at');const [search,setSearch]=useState('');const [page,setPage]=useState(1);const [pageInfo,setPageInfo]=useState({count:0,next:null,previous:null});const [previewItem,setPreviewItem]=useState(null)
+ const openedTargetRef=useRef(0)
  const load=()=>api.get('submissions/',{params:{ordering:sort,search,page}}).then(r=>{setSubs(r.data.results||r.data);setPageInfo({count:r.data.count??r.data.length,next:r.data.next,previous:r.data.previous})}).catch(()=>setError('Could not load submissions.'))
  useEffect(()=>{load()},[sort,page])
  const open=async s=>{setSelected(s);setComments('');const r=await api.get('activities/',{params:{faculty:s.faculty}});setActivities(r.data.results||r.data)}
+ useEffect(()=>{
+  if(!targetSubmissionId||openedTargetRef.current===targetSubmissionId)return
+  const match=subs.find(item=>item.id===targetSubmissionId)
+  if(match){
+   openedTargetRef.current=targetSubmissionId
+   open(match).catch(()=>{})
+   return
+  }
+  if(subs.length>0){
+   openedTargetRef.current=targetSubmissionId
+   api.get(`submissions/${targetSubmissionId}/`).then(r=>{if(r?.data?.id)open(r.data)}).catch(()=>{})
+  }
+ },[targetSubmissionId,subs])
  const decision=async value=>{
   if(!selected)return
   if(value==='REVISION'&&!comments.trim()){
@@ -828,14 +1118,15 @@ function Reviews({user}){
   try{
    await api.post(`submissions/${selected.id}/review/`,{decision:value,comments:comments.trim()})
    setSelected(null)
-   load()
+   await load()
+   onNotificationsChanged?.()
   }catch(e){
    setError(apiErrorMessage(e,'Review could not be saved.'))
   }finally{
    setBusy(false)
   }
  }
- const verify=async(id,value)=>{try{await api.post(`activities/${id}/verify/`,{verification_status:value});const r=await api.get('activities/',{params:{faculty:selected.faculty}});setActivities(r.data.results||r.data)}catch{setError('Could not update activity verification.')}}
+ const verify=async(id,value)=>{try{await api.post(`activities/${id}/verify/`,{verification_status:value});const r=await api.get('activities/',{params:{faculty:selected.faculty}});setActivities(r.data.results||r.data);onNotificationsChanged?.()}catch{setError('Could not update activity verification.')}}
  const download=async id=>{try{const r=await api.get(`submissions/${id}/pdf/`,{responseType:'blob'});const url=URL.createObjectURL(r.data);const a=document.createElement('a');a.href=url;a.download=`appraisal-${id}.pdf`;a.click();URL.revokeObjectURL(url)}catch{setError('Could not download report.')}}
  return <><PageIntro title="Appraisal reviews" description="Review faculty submissions, verify activity evidence and record appraisal decisions."/><div className="review-tools"><div className="search-input"><Search size={17}/><input placeholder="Search faculty, employee code or department" value={search} onChange={e=>setSearch(e.target.value)} onKeyDown={e=>e.key==='Enter'&&(page===1?load():setPage(1))}/></div><select value={sort} onChange={e=>setSort(e.target.value)}><option value="-submitted_at">Newest submissions</option><option value="faculty__first_name">Faculty name A–Z</option><option value="faculty__employee_code">Employee code</option><option value="total_score">Score (low to high)</option></select><button className="secondary-btn" onClick={()=>page===1?load():setPage(1)}>Apply</button></div>{error&&<div className="alert error">{error}</div>}<div className="panel table-panel"><div className="table-wrap"><table><thead><tr><th>Faculty member</th><th>Department</th><th>Period</th><th>Submitted</th><th>Score</th><th>Status</th><th>Actions</th></tr></thead><tbody>{subs.map(s=><tr key={s.id}><td><b>{s.faculty_name}</b><small>{s.employee_code||'No employee code'}</small></td><td>{s.department}</td><td>{s.period_name}</td><td>{fmtDate(s.submitted_at)}</td><td>{moneyOrScore(s.total_score)}</td><td><StatusBadge status={s.status}/></td><td><div className="inline-actions"><button className="tiny-btn" onClick={()=>open(s)}>Review</button><button className="download-btn" onClick={()=>download(s.id)}><ArrowDownToLine size={14}/></button></div></td></tr>)}</tbody></table>{subs.length===0&&<EmptyState title="No appraisal submissions" description="Faculty submissions will appear here once they are submitted."/>}</div><div className="table-toolbar"><span className="hint">{pageInfo.count} submissions ? page {page}</span><div className="inline-actions"><button className="secondary-btn" disabled={!pageInfo.previous} onClick={()=>setPage(p=>Math.max(1,p-1))}>Previous</button><button className="secondary-btn" disabled={!pageInfo.next} onClick={()=>setPage(p=>p+1)}>Next</button></div></div></div>{selected&&<div className="modal-backdrop" onMouseDown={e=>e.target===e.currentTarget&&setSelected(null)}><div className="review-modal"><div className="modal-heading"><div><span className="eyebrow">APPRAISAL REVIEW</span><h2>{selected.faculty_name}</h2><p>{selected.employee_code} · {selected.department} · {selected.period_name}</p></div><button className="icon-button" onClick={()=>setSelected(null)}><X size={19}/></button></div><div className="modal-body"><div className="status-row"><span>Current status</span><StatusBadge status={selected.status}/></div><div className="status-row"><span>Indicative verified score</span><b>{moneyOrScore(selected.total_score)} points</b></div><h3>Activities and evidence</h3>{activities.length===0?<p className="muted">No linked activity records were found.</p>:activities.map(a=><div className="review-activity" key={a.id}><div><b>{a.title}</b><span>{a.category_label} · {fmtDate(a.activity_date)}</span><small>{a.doi||a.journal_or_venue}</small>{a.evidence?.length>0&&<div style={{marginTop:'6px'}}><EvidenceList evidenceList={a.evidence} onPreview={setPreviewItem}/></div>}</div><StatusBadge status={a.verification_status}/><div className="inline-actions"><button className="tiny-btn green" onClick={()=>verify(a.id,'VERIFIED')}>Verify</button><button className="tiny-btn red" onClick={()=>verify(a.id,'REJECTED')}>Reject</button></div></div>)}<label>Reviewer comments<textarea value={comments} onChange={e=>setComments(e.target.value)} rows="3" placeholder="Add feedback or explain the decision…"/></label></div><div className="modal-actions"><button className="secondary-btn" onClick={()=>decision('UNDER_REVIEW')} disabled={busy}>Mark under review</button><button className="secondary-btn" onClick={()=>decision('REVISION')} disabled={busy}>Request revision</button><button className="danger-btn" onClick={()=>decision('REJECTED')} disabled={busy}>Reject</button><button className="primary-btn" onClick={()=>decision('APPROVED')} disabled={busy}>Approve appraisal</button></div></div></div>}<EvidencePreviewModal evidence={previewItem} onClose={()=>setPreviewItem(null)}/></>
 }

@@ -591,10 +591,36 @@ class Review(models.Model):
 
 
 class Notification(models.Model):
+    class Type(models.TextChoices):
+        GENERAL = "GENERAL", "General update"
+        ACTIVITY_VERIFICATION = "ACTIVITY_VERIFICATION", "Activity verification"
+        APPRAISAL_SUBMITTED = "APPRAISAL_SUBMITTED", "Appraisal submission"
+        REVIEW_PENDING = "REVIEW_PENDING", "Review request"
+        APPRAISAL_REVIEW = "APPRAISAL_REVIEW", "Appraisal decision"
+
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="notifications")
+    notification_type = models.CharField(
+        max_length=32,
+        choices=Type.choices,
+        default=Type.GENERAL,
+    )
     message = models.CharField(max_length=300)
+    activity = models.ForeignKey(
+        Activity,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="notifications",
+    )
+    submission = models.ForeignKey(
+        AppraisalSubmission,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="notifications",
+    )
     is_read = models.BooleanField(default=False)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
-        ordering = ["-created_at"]
+        ordering = ["-created_at", "-id"]

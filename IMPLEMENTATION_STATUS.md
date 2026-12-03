@@ -1,15 +1,19 @@
 # Implementation Status — FacultyAdvance
 
 ## Features Implemented
+- **Notification Center & Workflow Reference Linking:**
+  - Extended `Notification` (`backend/core/models.py`, migration `0010`) with non-destructive `notification_type` (`GENERAL`, `ACTIVITY_VERIFICATION`, `APPRAISAL_SUBMITTED`, `REVIEW_PENDING`, `APPRAISAL_REVIEW`) and nullable `activity` / `submission` foreign keys (`on_delete=SET_NULL`).
+  - Updated `NotificationSerializer` (`backend/core/serializers.py`) to expose `notification_type`, `type_label`, `reference_type`, `reference_id`, `target_path`, and `target_label` only when a valid, existing, role/department-authorized record exists (automatically clearing `target_path` if an activity is deleted or scope changes, and providing type-label fallback for legacy rows).
+  - Updated `NotificationViewSet` (`backend/core/views.py`) to strictly isolate notifications to `request.user`, support `?is_read=true|false` filtering, and return accurate cross-page `unread_count` on `list`, `mark_read`, and `mark_all_read`.
+  - Connected workflow notification creation in `ActivityViewSet.verify`, `SubmissionViewSet.submit_appraisal`, and `SubmissionViewSet.review` to attach `notification_type` and `activity` / `submission` references without introducing email or WebSocket infrastructure.
+  - Built the React Notification Center (`frontend/src/App.jsx`, `frontend/src/styles.css`):
+    - Topbar `<NotificationCenterMenu />` bell button + popover accessible from the main dashboard and all authenticated views, displaying unread count badge, quick refresh, mark-read / mark-all-read actions, and recent items.
+    - Sidebar unread count badge on `Notifications` and a `Recent notifications` section on the `Overview` dashboard for both faculty and reviewers.
+    - Full `/notifications` Notification Center page with `All` / `Unread` / `Read` filter tabs, pagination, read/unread badges, type badges, date-time timestamps, contextual deep links (`/activities?activity={id}`, `/appraisal?submission={id}`, `/reviews?submission={id}` with row highlighting / review modal auto-open), and live notification refresh after appraisal submission, activity verification, and review decisions.
 - **Activity Evidence Management & Secure Preview/Download:**
-  - Displayed all evidence documents associated with an activity across the `Activities` table, `Edit activity` form, and `Reviews` modal (`<EvidenceList />`, `<EvidenceRow />`), showing file type badges (`PDF`, `PNG`, `JPEG`) and original filenames.
-  - Added secure inline preview (`GET /api/evidence/{id}/preview/`, `<EvidencePreviewModal />`) for supported types (`PDF` via `<iframe>`, `PNG`/`JPEG` via `<img>`) streamed over authenticated `Blob` requests with `Content-Disposition: inline`, `X-Content-Type-Options: nosniff`, `Cache-Control: private, no-store`, and a sandboxed `Content-Security-Policy`—avoiding query-string tokens, public `/media/` URLs, or exposed filesystem paths.
-  - Preserved authorized attachment download (`GET /api/evidence/{id}/download/`) and added authorized evidence removal (`DELETE /api/evidence/{id}/`) for owning faculty when the appraisal period is unlocked (`409 Conflict` when locked) or administrators, recorded in `AuditLog`.
-  - Extended `POST /api/activities/{id}/evidence/` and the `Activities` form to support multi-file uploads (`files` / `file`) using the existing `EvidenceDocument` foreign-key relationship without schema changes or breaking single-file callers.
-  - Strengthened client-side and backend upload validation: non-empty size check, `EVIDENCE_UPLOAD_MAX_BYTES` size cap enforcement, allowed extension check (`.pdf`, `.png`, `.jpg`, `.jpeg`), declared MIME `content_type` verification, binary `%PDF-` signature / Pillow image header format verification, and existing `scan_uploaded_file` hook.
-  - Enforced strict access control across upload, delete, preview, and download: faculty may only access/manage their own documents, HOD reviewers may only preview/download evidence for faculty in their assigned department, and administrators have authorized cross-department access.
+  - Displayed all evidence documents per activity with file-type badges, secure inline blob preview (`GET /api/evidence/{id}/preview/`), authorized download, unlocked evidence deletion (`DELETE /api/evidence/{id}/`), multi-file atomic upload, and extension/MIME/header/size validation.
 - **Faculty Activity Editing & Deletion (Frontend):**
-  - Connected existing backend `PATCH /api/activities/{id}/`, `DELETE /api/activities/{id}/`, and `POST /api/activities/{id}/evidence/` APIs to the faculty `Activities` interface in `frontend/src/App.jsx` reusing the single `activity-form` component, confirmation dialog deletion, and lock/revision-aware actions.
+  - Connected `PATCH /api/activities/{id}/`, `DELETE /api/activities/{id}/`, and `POST /api/activities/{id}/evidence/` to `Activities` reusing the single `activity-form`, delete confirmation modal, and lock/revision-aware actions.
 - **Faculty Profile Management Interface & Self-Service Validation:**
   - Full React `Profile` management UI with permitted personal & scholarly fields, read-only institutional panel, persisted reload, reset changes, validation errors, and `MeView`/`UserSerializer` self-service guards.
 - **Backend Root URL (`/`) Status & Routing Fix:**
@@ -26,23 +30,24 @@
   - Read-only `department` on self-service profile APIs (`/api/auth/me/`); admin-only updates via `/api/users/{id}/` with audit logging.
 
 ## Files Modified
-- `backend/core/serializers.py`: Updated `EvidenceSerializer` to return `id`, `original_name`, `file_type`, `content_type`, `previewable`, `file` (authorized download route), `preview_url` (authorized inline preview route), and `uploaded_at` without exposing storage paths or public URLs.
-- `backend/core/views.py`: Added `_check_evidence_read_access`, `_stream_evidence_response`, `_validate_single_evidence_upload`, `EvidencePreviewView`, and `EvidenceDetailView`; updated `EvidenceUploadView` for multi-file atomic uploads, strict ownership/lock checks, and extension + MIME + magic-byte/header validation.
-- `backend/core/urls.py`: Registered `evidence/<int:evidence_id>/` (`evidence-detail`) and `evidence/<int:evidence_id>/preview/` (`evidence-preview`).
-- `backend/core/tests.py`: Expanded `EvidenceSecurityTests` with coverage for multi-file uploads, serializer path non-exposure, declared MIME/empty-file validation, preview role/department permissions, and unlocked vs. locked evidence deletion.
-- `frontend/src/App.jsx`: Added multi-file evidence selection, client-side upload validation, staged file management, `<EvidenceList />`, `<EvidenceRow />`, and `<EvidencePreviewModal />` across `Activities` and `Reviews`.
-- `frontend/src/styles.css`: Added minimal styles for evidence rows, file-type pills, staged file chips, and preview modal frames.
-- `frontend/src/App.test.jsx`: Added Vitest coverage for multi-file evidence display, file-type badges, and secure blob preview lifecycle.
+- `backend/core/models.py`: Added `Notification.Type` choices, `notification_type`, and nullable `activity` / `submission` foreign keys (`on_delete=SET_NULL`).
+- `backend/core/migrations/0010_alter_notification_options_notification_activity_and_more.py`: Additive schema migration for `Notification` type and optional activity/submission references.
+- `backend/core/serializers.py`: Expanded `NotificationSerializer` with `notification_type`, `type_label`, `reference_type`, `reference_id`, `target_path`, and `target_label`.
+- `backend/core/views.py`: Wired workflow notification types/references and enhanced `NotificationViewSet` with strict per-user isolation, `is_read` filtering, and `unread_count` metadata.
+- `backend/core/tests.py`: Added authorization, user-isolation, `mark_read` / `mark_all_read`, `is_read` filter, and valid/deleted reference link tests to `NotificationWorkflowTests`.
+- `frontend/src/App.jsx`: Added topbar `<NotificationCenterMenu />`, sidebar unread badge, `Overview` dashboard notifications section, enhanced `/notifications` center, deep-link highlighting/opening, and post-action notification state refresh.
+- `frontend/src/styles.css`: Added styling for topbar notification bell/popover, badges, filter tabs, read/unread notification cards, and highlighted deep-linked rows.
+- `frontend/src/App.test.jsx`: Added Vitest coverage for dashboard notification center access, unread count updates, type/timestamp/link display, `mark_read`, and `mark_all_read`.
 - `IMPLEMENTATION_STATUS.md`: Updated implementation status.
 
 ## Database Migrations
-- None required (`EvidenceDocument` already uses a many-to-one `ForeignKey` to `Activity` via `related_name="evidence"`, preserving all existing single-file records).
+- `core/migrations/0010_alter_notification_options_notification_activity_and_more.py` (applied cleanly via `manage.py migrate`).
 
 ## Tests Performed
 - **Django System Check:** `python FacultyAdvance\backend\manage.py check` — 0 issues.
-- **Backend Evidence, Lock & Workflow Tests:** `python FacultyAdvance\backend\manage.py test core.tests.EvidenceSecurityTests core.tests.NotificationWorkflowTests core.tests.AppraisalSubmissionLockingTests` — 36/36 passed (`OK`).
-- **Frontend Vitest Suite:** `npm --prefix FacultyAdvance\frontend test` — 9/9 passed (`App.test.jsx`).
-- **Frontend Production Build:** `npm --prefix FacultyAdvance\frontend run build` — Vite v5.4.21 built cleanly in 5.12s (`1643 modules transformed`, 0 errors).
+- **Backend Notification & Retention Tests:** `python FacultyAdvance\backend\manage.py test core.tests.NotificationWorkflowTests core.tests.DataRetentionTests` — 12/12 passed (`OK`).
+- **Frontend Vitest Suite:** `npm --prefix FacultyAdvance\frontend test` — 10/10 passed (`App.test.jsx`).
+- **Frontend Production Build:** `npm --prefix FacultyAdvance\frontend run build` — Vite v5.4.21 built cleanly (`1643 modules transformed`, 0 errors).
 
 ## Known Limitations
 - Git CLI executable is not installed on the system PATH in this Windows environment (`CommandNotFoundException: git`), preventing automated execution of `git commit` and `git push`.

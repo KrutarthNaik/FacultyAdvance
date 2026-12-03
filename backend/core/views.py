@@ -59,8 +59,23 @@ User = get_user_model()
 logger = logging.getLogger(__name__)
 
 
-def create_workflow_notification(user, *, message, email_subject=None, email_message=None):
-    notification = Notification.objects.create(user=user, message=(message or "")[:300])
+def create_workflow_notification(
+    user,
+    *,
+    message,
+    notification_type=Notification.Type.GENERAL,
+    activity=None,
+    submission=None,
+    email_subject=None,
+    email_message=None,
+):
+    notification = Notification.objects.create(
+        user=user,
+        notification_type=notification_type,
+        message=(message or "")[:300],
+        activity=activity,
+        submission=submission,
+    )
     if user.email and getattr(settings, "EMAIL_ALERTS_ENABLED", False):
         send_alert_email(
             user,
@@ -426,7 +441,9 @@ class PrivacyExportView(APIView):
         submissions = AppraisalSubmission.objects.filter(faculty=user).select_related(
             "period", "policy"
         ).prefetch_related("reviews", "snapshots")
-        notifications = Notification.objects.filter(user=user)
+        notifications = Notification.objects.filter(user=user).select_related(
+            "user", "activity__faculty", "submission__faculty"
+        )
         record_audit_event(
             actor=user,
             event_type="personal_data_exported",
@@ -577,6 +594,8 @@ class ActivityViewSet(viewsets.ModelViewSet):
         create_workflow_notification(
             activity.faculty,
             message=message[:300],
+            notification_type=Notification.Type.ACTIVITY_VERIFICATION,
+            activity=activity,
             email_subject=f"FacultyAdvance activity update: {activity.title}",
             email_message=message,
         )
@@ -997,6 +1016,8 @@ class SubmissionViewSet(viewsets.ReadOnlyModelViewSet):
         create_workflow_notification(
             request.user,
             message=f"Your appraisal for {period.name} was submitted.",
+            notification_type=Notification.Type.APPRAISAL_SUBMITTED,
+            submission=submission,
             email_subject=f"FacultyAdvance appraisal submitted: {period.name}",
             email_message=f"Your appraisal for {period.name} was submitted. You will receive review updates by email as the workflow progresses.",
         )
@@ -1007,6 +1028,8 @@ class SubmissionViewSet(viewsets.ReadOnlyModelViewSet):
             create_workflow_notification(
                 reviewer,
                 message=f"{request.user.get_full_name() or request.user.username} submitted an appraisal for {period.name}.",
+                notification_type=Notification.Type.REVIEW_PENDING,
+                submission=submission,
                 email_subject=f"FacultyAdvance appraisal review pending: {period.name}",
                 email_message=f"{request.user.get_full_name() or request.user.username} submitted an appraisal for {period.name}. Please review the submission in the admin workflow.",
             )
@@ -1036,7 +1059,12 @@ class SubmissionViewSet(viewsets.ReadOnlyModelViewSet):
             instance=submission,
             details={"decision": decision},
         )
-        Notification.objects.create(user=submission.faculty, message=f"Your appraisal status changed to {decision.replace('_', ' ').lower()}. {comments}"[:300])
+        Notification.objects.create(
+            user=submission.faculty,
+            notification_type=Notification.Type.APPRAISAL_REVIEW,
+            submission=submission,
+            message=f"Your appraisal status changed to {decision.replace('_', ' ').lower()}. {comments}".strip()[:300],
+        )
         return Response(SubmissionSerializer(submission).data)
 
 class ScoreView(APIView):
@@ -1071,17 +1099,52 @@ class DashboardView(APIView):
 
 class NotificationViewSet(viewsets.ReadOnlyModelViewSet):
     serializer_class = NotificationSerializer
+    permission_classes = [IsAuthenticated]
+
+    def _base_user_queryset(self):
+        return Notification.objects.filter(user=self.request.user).select_related(
+            "user", "activity__faculty", "submission__faculty"
+        )
+
     def get_queryset(self):
-        return Notification.objects.filter(user=self.request.user)
+        qs = self._base_user_queryset()
+        if self.action == "list":
+            is_read_param = self.request.query_params.get("is_read")
+            if is_read_param is not None:
+                normalized = is_read_param.strip().lower()
+                if normalized in {"true", "1"}:
+                    qs = qs.filter(is_read=True)
+                elif normalized in {"false", "0"}:
+                    qs = qs.filter(is_read=False)
+        return qs
+
+    def list(self, request, *args, **kwargs):
+        unread_count = Notification.objects.filter(user=request.user, is_read=False).count()
+        response = super().list(request, *args, **kwargs)
+        if isinstance(response.data, dict):
+            response.data["unread_count"] = unread_count
+        return response
+
     @action(detail=False, methods=["post"], url_path="mark_all_read")
     def mark_all_read(self, request):
-        self.get_queryset().filter(is_read=False).update(is_read=True)
-        return Response({"detail": "All notifications marked as read."})
+        updated = Notification.objects.filter(user=request.user, is_read=False).update(is_read=True)
+        return Response(
+            {
+                "detail": "All notifications marked as read.",
+                "updated_count": updated,
+                "unread_count": 0,
+            }
+        )
 
     @action(detail=True, methods=["post"])
     def mark_read(self, request, pk=None):
-        obj = self.get_object(); obj.is_read = True; obj.save(update_fields=["is_read"])
-        return Response(NotificationSerializer(obj).data)
+        obj = self.get_object()
+        if not obj.is_read:
+            obj.is_read = True
+            obj.save(update_fields=["is_read"])
+        data = NotificationSerializer(obj, context={"request": request}).data
+        data["unread_count"] = Notification.objects.filter(user=request.user, is_read=False).count()
+        return Response(data)
 
 class OrcidSearchView(APIView):
     permission_classes = [IsAuthenticated]
