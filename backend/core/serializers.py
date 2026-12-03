@@ -152,18 +152,60 @@ class StrongTokenObtainPairSerializer(TokenObtainPairSerializer):
         return validated
 
 
+EVIDENCE_MEDIA_TYPES = {
+    "pdf": ("PDF", "application/pdf", True),
+    "png": ("PNG", "image/png", True),
+    "jpg": ("JPEG", "image/jpeg", True),
+    "jpeg": ("JPEG", "image/jpeg", True),
+}
+
+
 class EvidenceSerializer(serializers.ModelSerializer):
     file = serializers.SerializerMethodField()
+    preview_url = serializers.SerializerMethodField()
+    file_type = serializers.SerializerMethodField()
+    content_type = serializers.SerializerMethodField()
+    previewable = serializers.SerializerMethodField()
 
     class Meta:
         model = EvidenceDocument
-        fields = ["id", "file", "original_name", "uploaded_at"]
-        read_only_fields = ["id", "original_name", "uploaded_at"]
+        fields = [
+            "id",
+            "original_name",
+            "file_type",
+            "content_type",
+            "previewable",
+            "file",
+            "preview_url",
+            "uploaded_at",
+        ]
+        read_only_fields = fields
+
+    def _ext_info(self, obj):
+        name = obj.original_name or (obj.file.name if obj.file else "")
+        ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+        return EVIDENCE_MEDIA_TYPES.get(ext, (ext.upper() or "FILE", "application/octet-stream", False))
 
     def get_file(self, obj):
         path = reverse("evidence-download", kwargs={"evidence_id": obj.pk})
         request = self.context.get("request")
         return request.build_absolute_uri(path) if request else path
+
+    def get_preview_url(self, obj):
+        if not self._ext_info(obj)[2]:
+            return None
+        path = reverse("evidence-preview", kwargs={"evidence_id": obj.pk})
+        request = self.context.get("request")
+        return request.build_absolute_uri(path) if request else path
+
+    def get_file_type(self, obj):
+        return self._ext_info(obj)[0]
+
+    def get_content_type(self, obj):
+        return self._ext_info(obj)[1]
+
+    def get_previewable(self, obj):
+        return self._ext_info(obj)[2]
 
 
 

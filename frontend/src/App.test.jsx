@@ -353,4 +353,72 @@ describe('sign-in experience', () => {
     expect(screen.queryByRole('button', { name: /Edit 2026 Submitted Paper/i })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /Delete 2026 Submitted Paper/i })).not.toBeInTheDocument()
   })
+
+  it('displays all attached evidence files with file types and opens secure preview', async () => {
+    localStorage.setItem('access_token', 'faculty-token')
+    window.history.replaceState({}, '', '/activities')
+    const originalCreateObjectURL = URL.createObjectURL
+    const originalRevokeObjectURL = URL.revokeObjectURL
+    URL.createObjectURL = vi.fn(() => 'blob:secure-preview-url')
+    URL.revokeObjectURL = vi.fn()
+
+    try {
+      api.get.mockImplementation((url) => {
+        if (url === 'auth/me/') {
+          return Promise.resolve({ data: { id: 3, username: 'faculty', role: 'FACULTY', first_name: 'Aarav' } })
+        }
+        if (url === 'activities/') {
+          return Promise.resolve({
+            data: {
+              results: [
+                {
+                  id: 41,
+                  category: 'PUBLICATION',
+                  category_label: 'Research publication',
+                  title: 'Multi-Evidence Paper',
+                  activity_date: '2026-06-15',
+                  verification_status: 'PENDING',
+                  is_locked: false,
+                  evidence: [
+                    { id: 101, original_name: 'certificate.pdf', file_type: 'PDF', content_type: 'application/pdf', previewable: true },
+                    { id: 102, original_name: 'conference_photo.png', file_type: 'PNG', content_type: 'image/png', previewable: true },
+                  ],
+                },
+              ],
+            },
+          })
+        }
+        if (url === 'submissions/') return Promise.resolve({ data: { results: [] } })
+        if (url === 'periods/') {
+          return Promise.resolve({
+            data: { results: [{ id: 2, name: 'AY 2026-27', start_date: '2026-04-01', end_date: '2027-03-31', is_active: true }] },
+          })
+        }
+        if (url === 'evidence/102/preview/') {
+          return Promise.resolve({ data: new Blob(['png-bytes'], { type: 'image/png' }) })
+        }
+        return Promise.reject(new Error(`Unexpected GET ${url}`))
+      })
+
+      const user = userEvent.setup()
+      render(<BrowserRouter><App /></BrowserRouter>)
+
+      expect(await screen.findByText('certificate.pdf')).toBeVisible()
+      expect(screen.getByText('conference_photo.png')).toBeVisible()
+      expect(screen.getByText('PDF')).toBeVisible()
+      expect(screen.getByText('PNG')).toBeVisible()
+
+      await user.click(screen.getByRole('button', { name: 'Preview conference_photo.png' }))
+      expect(await screen.findByRole('dialog', { name: 'Preview conference_photo.png' })).toBeVisible()
+      await waitFor(() => expect(api.get).toHaveBeenCalledWith('evidence/102/preview/', { responseType: 'blob' }))
+      expect(await screen.findByAltText('conference_photo.png')).toHaveAttribute('src', 'blob:secure-preview-url')
+
+      await user.click(screen.getByRole('button', { name: 'Close preview' }))
+      expect(screen.queryByRole('dialog', { name: 'Preview conference_photo.png' })).not.toBeInTheDocument()
+      expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:secure-preview-url')
+    } finally {
+      URL.createObjectURL = originalCreateObjectURL
+      URL.revokeObjectURL = originalRevokeObjectURL
+    }
+  })
 })

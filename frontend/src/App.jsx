@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
-import { Activity as ActivityIcon, AlertCircle, ArrowDownToLine, Bell, BookOpen, BriefcaseBusiness, ChartNoAxesCombined, CheckCircle2, ChevronRight, ClipboardList, FileText, GraduationCap, LayoutDashboard, Lock, LogOut, Menu, Pencil, Plus, RefreshCw, Search, ShieldCheck, Trash2, UserRound, X } from 'lucide-react'
+import { Activity as ActivityIcon, AlertCircle, ArrowDownToLine, Bell, BookOpen, BriefcaseBusiness, ChartNoAxesCombined, CheckCircle2, ChevronRight, ClipboardList, Eye, FileText, GraduationCap, LayoutDashboard, Lock, LogOut, Menu, Pencil, Plus, RefreshCw, Search, ShieldCheck, Trash2, UserRound, X } from 'lucide-react'
 import api from './api'
 
 const categories = [
@@ -10,6 +10,43 @@ const roleLabel = { FACULTY:'Faculty member', HOD:'HOD / Reviewer', ADMIN:'Unive
 const fmtDate = (v) => v ? new Date(v).toLocaleDateString('en-IN') : '—'
 const moneyOrScore = (v) => Number(v || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })
 const evidenceUploadMaxMb = Number(import.meta.env.VITE_EVIDENCE_UPLOAD_MAX_MB || 10)
+const allowedEvidenceMimeByExt = {
+  pdf: ['application/pdf', 'application/x-pdf'],
+  png: ['image/png', 'image/x-png'],
+  jpg: ['image/jpeg', 'image/jpg', 'image/pjpeg'],
+  jpeg: ['image/jpeg', 'image/jpg', 'image/pjpeg'],
+}
+const evidenceTypeLabel = (itemOrName) => {
+  if (itemOrName && typeof itemOrName === 'object' && itemOrName.file_type) return itemOrName.file_type
+  const name = typeof itemOrName === 'string' ? itemOrName : (itemOrName?.original_name || itemOrName?.name || '')
+  const ext = name.includes('.') ? name.split('.').pop().toLowerCase() : ''
+  if (ext === 'jpg' || ext === 'jpeg') return 'JPEG'
+  if (ext === 'pdf' || ext === 'png') return ext.toUpperCase()
+  return ext ? ext.toUpperCase() : 'FILE'
+}
+const isEvidencePreviewable = (ev) => {
+  if (typeof ev?.previewable === 'boolean') return ev.previewable
+  const label = evidenceTypeLabel(ev)
+  return ['PDF', 'PNG', 'JPEG'].includes(label)
+}
+const validateEvidenceFile = (file) => {
+  const name = file?.name || 'file'
+  const ext = name.includes('.') ? name.split('.').pop().toLowerCase() : ''
+  if (!allowedEvidenceMimeByExt[ext]) {
+    return `"${name}": Only PDF, PNG, JPG, and JPEG files are supported.`
+  }
+  const declared = (file.type || '').split(';')[0].trim().toLowerCase()
+  if (declared && declared !== 'application/octet-stream' && !allowedEvidenceMimeByExt[ext].includes(declared)) {
+    return `"${name}": File content type (${declared}) does not match .${ext}.`
+  }
+  if (!file.size || file.size <= 0) {
+    return `"${name}": Uploaded file cannot be empty.`
+  }
+  if (file.size > evidenceUploadMaxMb * 1024 * 1024) {
+    return `"${name}": File must be ${evidenceUploadMaxMb} MB or smaller.`
+  }
+  return null
+}
 const apiErrorMessage = (error, fallback) => {
   const data = error.response?.data
   if (typeof data?.detail === 'string') return data.detail
@@ -366,7 +403,9 @@ function Activities({user}){
  const [success,setSuccess]=useState('')
  const [fieldErrors,setFieldErrors]=useState({})
  const [form,setForm]=useState(emptyForm)
- const [file,setFile]=useState(null)
+ const [files,setFiles]=useState([])
+ const [fileError,setFileError]=useState('')
+ const [previewItem,setPreviewItem]=useState(null)
  const [isLocked,setIsLocked]=useState(false)
  const [isRevision,setIsRevision]=useState(false)
  const [activePeriod,setActivePeriod]=useState(null)
@@ -411,7 +450,8 @@ function Activities({user}){
   setShow(false)
   setEditingActivity(null)
   setForm(emptyForm())
-  setFile(null)
+  setFiles([])
+  setFileError('')
   setFieldErrors({})
  }
 
@@ -423,7 +463,8 @@ function Activities({user}){
   }
   setEditingActivity(null)
   setForm(emptyForm())
-  setFile(null)
+  setFiles([])
+  setFileError('')
   setFieldErrors({})
   setError('')
   setSuccess('')
@@ -447,11 +488,47 @@ function Activities({user}){
    doi:a.doi||'',
    role_or_level:a.role_or_level||'',
   })
-  setFile(null)
+  setFiles([])
+  setFileError('')
   setFieldErrors({})
   setError('')
   setSuccess('')
   setShow(true)
+ }
+
+ const handleFilesSelected=e=>{
+  const picked=Array.from(e.target.files||[])
+  e.target.value=''
+  if(!picked.length)return
+  for(const candidate of picked){
+   const validationMsg=validateEvidenceFile(candidate)
+   if(validationMsg){
+    setFileError(validationMsg)
+    return
+   }
+  }
+  setFileError('')
+  setFiles(current=>{
+   const existingKeys=new Set(current.map(item=>`${item.name}:${item.size}`))
+   return [...current,...picked.filter(item=>!existingKeys.has(`${item.name}:${item.size}`))]
+  })
+ }
+
+ const removeStagedFile=index=>{
+  setFiles(current=>current.filter((_,i)=>i!==index))
+  setFileError('')
+ }
+
+ const removeAttachedEvidence=async ev=>{
+  setError('');setSuccess('')
+  try{
+   await api.delete(`evidence/${ev.id}/`)
+   setEditingActivity(current=>current?{...current,evidence:(current.evidence||[]).filter(item=>item.id!==ev.id)}:null)
+   setSuccess(`Removed "${ev.original_name||'evidence'}".`)
+   await load()
+  }catch(e){
+   setError(apiErrorMessage(e,'Could not remove evidence file.'))
+  }
  }
 
  const requestDelete=a=>{
@@ -489,15 +566,22 @@ function Activities({user}){
    closeForm()
    return
   }
-  if(file&&file.size>evidenceUploadMaxMb*1024*1024){setError(`Evidence file must be ${evidenceUploadMaxMb} MB or smaller.`);return}
-  setBusy(true);setError('');setSuccess('');setFieldErrors({})
+  for(const candidate of files){
+   const validationMsg=validateEvidenceFile(candidate)
+   if(validationMsg){
+    setFileError(validationMsg)
+    setError(validationMsg)
+    return
+   }
+  }
+  setBusy(true);setError('');setSuccess('');setFieldErrors({});setFileError('')
   try{
    const {data}=editingActivity
     ?await api.patch(`activities/${editingActivity.id}/`,form)
     :await api.post('activities/',form)
-   if(file){
+   if(files.length>0){
     const fd=new FormData()
-    fd.append('file',file)
+    files.forEach(item=>fd.append('files',item))
     await api.post(`activities/${data.id}/evidence/`,fd,{headers:{'Content-Type':'multipart/form-data'}})
    }
    setSuccess(editingActivity?'Activity updated successfully.':'Activity saved. It is now pending verification.')
@@ -605,10 +689,25 @@ function Activities({user}){
     <textarea name="description" value={form.description} onChange={change} rows="3"/>
     {fieldErrors.description&&<small className="field-error">{fieldErrors.description}</small>}
    </label>
-   <label>Supporting evidence (PDF/JPG/PNG, max {evidenceUploadMaxMb} MB)
-    <input type="file" accept=".pdf,.jpg,.jpeg,.png" onChange={e=>setFile(e.target.files[0]||null)}/>
-    {editingActivity?.evidence?.length>0&&<small className="hint">Current file: {editingActivity.evidence[0].original_name||'Attached document'}. Leave empty to keep existing evidence.</small>}
+   <label>Supporting evidence (PDF, PNG, JPG/JPEG — max {evidenceUploadMaxMb} MB per file; multiple files allowed)
+    <input type="file" multiple accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/png,image/jpeg" onChange={handleFilesSelected}/>
+    {fileError&&<small className="field-error" role="alert">{fileError}</small>}
    </label>
+   {files.length>0&&<div className="staged-files" aria-label="Selected files to upload">
+    <small className="hint">{files.length} file(s) ready to upload:</small>
+    {files.map((item,idx)=><div className="evidence-item" key={`${item.name}-${idx}`}>
+     <div className="evidence-meta">
+      <span className="file-type-pill">{evidenceTypeLabel(item)}</span>
+      <span className="evidence-name" title={item.name}>{item.name}</span>
+      <small className="hint">({Math.max(1,Math.round(item.size/1024))} KB)</small>
+     </div>
+     <button type="button" className="tiny-btn red" onClick={()=>removeStagedFile(idx)} aria-label={`Remove selected ${item.name}`}>Remove</button>
+    </div>)}
+   </div>}
+   {editingActivity?.evidence?.length>0&&<div className="staged-files" aria-label="Existing attached evidence">
+    <small className="hint">Attached evidence ({editingActivity.evidence.length} file(s)):</small>
+    <EvidenceList evidenceList={editingActivity.evidence} onPreview={setPreviewItem} canRemove={!isItemLocked(editingActivity)} onRemove={removeAttachedEvidence}/>
+   </div>}
    <div className="form-actions">
     <button className="secondary-btn" type="button" onClick={closeForm} disabled={busy}>Cancel</button>
     <button className="primary-btn" disabled={busy}>{busy?'Saving…':(editingActivity?'Update activity':'Save activity')}</button>
@@ -616,7 +715,7 @@ function Activities({user}){
   </form>}
   <div className="panel table-panel">
    <div className="table-toolbar"><div><h3>Activity history</h3><p>{items.length} record(s) found</p></div><span className="hint">Only verified activities contribute to the score.</span></div>
-   {items.length===0?<EmptyState title="No activities yet" description="Add your first research, teaching or academic activity."/>:<div className="table-wrap"><table><thead><tr><th>Activity</th><th>Category</th><th>Date</th><th>Evidence</th><th>Status</th><th>{user.role==='FACULTY'?'Actions':'Review'}</th></tr></thead><tbody>{items.map(a=>{const lockedRow=isItemLocked(a);return <tr key={a.id}><td><b>{a.title}</b><small>{a.doi||a.journal_or_venue||a.faculty_name||''}</small>{a.reviewer_note&&<small className="hint">Reviewer note: {a.reviewer_note}</small>}</td><td>{a.category_label}</td><td>{fmtDate(a.activity_date)}</td><td>{a.evidence?.length ? <EvidenceDownload evidence={a.evidence[0]} /> : '—'}</td><td><StatusBadge status={a.verification_status}/></td><td>{user.role==='FACULTY'?(lockedRow?<span className="status-badge neutral" title="Locked because an appraisal for this period has been submitted"><Lock size={11}/> Locked</span>:<div className="inline-actions"><button type="button" className="tiny-btn" onClick={()=>startEdit(a)} disabled={busy||deleting} aria-label={`Edit ${a.title}`}><Pencil size={11}/> Edit</button><button type="button" className="tiny-btn red" onClick={()=>requestDelete(a)} disabled={busy||deleting} aria-label={`Delete ${a.title}`}><Trash2 size={11}/> Delete</button></div>):<div className="inline-actions"><button className="tiny-btn green" onClick={()=>verify(a.id,'VERIFIED')}>Verify</button><button className="tiny-btn red" onClick={()=>verify(a.id,'REJECTED')}>Reject</button></div>}</td></tr>})}</tbody></table></div>}
+   {items.length===0?<EmptyState title="No activities yet" description="Add your first research, teaching or academic activity."/>:<div className="table-wrap"><table><thead><tr><th>Activity</th><th>Category</th><th>Date</th><th>Evidence</th><th>Status</th><th>{user.role==='FACULTY'?'Actions':'Review'}</th></tr></thead><tbody>{items.map(a=>{const lockedRow=isItemLocked(a);return <tr key={a.id}><td><b>{a.title}</b><small>{a.doi||a.journal_or_venue||a.faculty_name||''}</small>{a.reviewer_note&&<small className="hint">Reviewer note: {a.reviewer_note}</small>}</td><td>{a.category_label}</td><td>{fmtDate(a.activity_date)}</td><td>{a.evidence?.length ? <EvidenceList evidenceList={a.evidence} onPreview={setPreviewItem} /> : '—'}</td><td><StatusBadge status={a.verification_status}/></td><td>{user.role==='FACULTY'?(lockedRow?<span className="status-badge neutral" title="Locked because an appraisal for this period has been submitted"><Lock size={11}/> Locked</span>:<div className="inline-actions"><button type="button" className="tiny-btn" onClick={()=>startEdit(a)} disabled={busy||deleting} aria-label={`Edit ${a.title}`}><Pencil size={11}/> Edit</button><button type="button" className="tiny-btn red" onClick={()=>requestDelete(a)} disabled={busy||deleting} aria-label={`Delete ${a.title}`}><Trash2 size={11}/> Delete</button></div>):<div className="inline-actions"><button className="tiny-btn green" onClick={()=>verify(a.id,'VERIFIED')}>Verify</button><button className="tiny-btn red" onClick={()=>verify(a.id,'REJECTED')}>Reject</button></div>}</td></tr>})}</tbody></table></div>}
   </div>
   {confirmDelete&&<div className="modal-backdrop" onMouseDown={e=>e.target===e.currentTarget&&!deleting&&setConfirmDelete(null)}>
    <div className="review-modal" role="dialog" aria-modal="true" aria-labelledby="delete-activity-heading" style={{maxWidth:'460px'}}>
@@ -637,6 +736,7 @@ function Activities({user}){
     </div>
    </div>
   </div>}
+  <EvidencePreviewModal evidence={previewItem} onClose={()=>setPreviewItem(null)}/>
  </>
 }
 
@@ -714,7 +814,7 @@ function Appraisal({user}){
 }
 
 function Reviews({user}){
- const [subs,setSubs]=useState([]);const [selected,setSelected]=useState(null);const [activities,setActivities]=useState([]);const [comments,setComments]=useState('');const [busy,setBusy]=useState(false);const [error,setError]=useState('');const [sort,setSort]=useState('-submitted_at');const [search,setSearch]=useState('');const [page,setPage]=useState(1);const [pageInfo,setPageInfo]=useState({count:0,next:null,previous:null})
+ const [subs,setSubs]=useState([]);const [selected,setSelected]=useState(null);const [activities,setActivities]=useState([]);const [comments,setComments]=useState('');const [busy,setBusy]=useState(false);const [error,setError]=useState('');const [sort,setSort]=useState('-submitted_at');const [search,setSearch]=useState('');const [page,setPage]=useState(1);const [pageInfo,setPageInfo]=useState({count:0,next:null,previous:null});const [previewItem,setPreviewItem]=useState(null)
  const load=()=>api.get('submissions/',{params:{ordering:sort,search,page}}).then(r=>{setSubs(r.data.results||r.data);setPageInfo({count:r.data.count??r.data.length,next:r.data.next,previous:r.data.previous})}).catch(()=>setError('Could not load submissions.'))
  useEffect(()=>{load()},[sort,page])
  const open=async s=>{setSelected(s);setComments('');const r=await api.get('activities/',{params:{faculty:s.faculty}});setActivities(r.data.results||r.data)}
@@ -737,22 +837,32 @@ function Reviews({user}){
  }
  const verify=async(id,value)=>{try{await api.post(`activities/${id}/verify/`,{verification_status:value});const r=await api.get('activities/',{params:{faculty:selected.faculty}});setActivities(r.data.results||r.data)}catch{setError('Could not update activity verification.')}}
  const download=async id=>{try{const r=await api.get(`submissions/${id}/pdf/`,{responseType:'blob'});const url=URL.createObjectURL(r.data);const a=document.createElement('a');a.href=url;a.download=`appraisal-${id}.pdf`;a.click();URL.revokeObjectURL(url)}catch{setError('Could not download report.')}}
- return <><PageIntro title="Appraisal reviews" description="Review faculty submissions, verify activity evidence and record appraisal decisions."/><div className="review-tools"><div className="search-input"><Search size={17}/><input placeholder="Search faculty, employee code or department" value={search} onChange={e=>setSearch(e.target.value)} onKeyDown={e=>e.key==='Enter'&&(page===1?load():setPage(1))}/></div><select value={sort} onChange={e=>setSort(e.target.value)}><option value="-submitted_at">Newest submissions</option><option value="faculty__first_name">Faculty name A–Z</option><option value="faculty__employee_code">Employee code</option><option value="total_score">Score (low to high)</option></select><button className="secondary-btn" onClick={()=>page===1?load():setPage(1)}>Apply</button></div>{error&&<div className="alert error">{error}</div>}<div className="panel table-panel"><div className="table-wrap"><table><thead><tr><th>Faculty member</th><th>Department</th><th>Period</th><th>Submitted</th><th>Score</th><th>Status</th><th>Actions</th></tr></thead><tbody>{subs.map(s=><tr key={s.id}><td><b>{s.faculty_name}</b><small>{s.employee_code||'No employee code'}</small></td><td>{s.department}</td><td>{s.period_name}</td><td>{fmtDate(s.submitted_at)}</td><td>{moneyOrScore(s.total_score)}</td><td><StatusBadge status={s.status}/></td><td><div className="inline-actions"><button className="tiny-btn" onClick={()=>open(s)}>Review</button><button className="download-btn" onClick={()=>download(s.id)}><ArrowDownToLine size={14}/></button></div></td></tr>)}</tbody></table>{subs.length===0&&<EmptyState title="No appraisal submissions" description="Faculty submissions will appear here once they are submitted."/>}</div><div className="table-toolbar"><span className="hint">{pageInfo.count} submissions ? page {page}</span><div className="inline-actions"><button className="secondary-btn" disabled={!pageInfo.previous} onClick={()=>setPage(p=>Math.max(1,p-1))}>Previous</button><button className="secondary-btn" disabled={!pageInfo.next} onClick={()=>setPage(p=>p+1)}>Next</button></div></div></div>{selected&&<div className="modal-backdrop" onMouseDown={e=>e.target===e.currentTarget&&setSelected(null)}><div className="review-modal"><div className="modal-heading"><div><span className="eyebrow">APPRAISAL REVIEW</span><h2>{selected.faculty_name}</h2><p>{selected.employee_code} · {selected.department} · {selected.period_name}</p></div><button className="icon-button" onClick={()=>setSelected(null)}><X size={19}/></button></div><div className="modal-body"><div className="status-row"><span>Current status</span><StatusBadge status={selected.status}/></div><div className="status-row"><span>Indicative verified score</span><b>{moneyOrScore(selected.total_score)} points</b></div><h3>Activities and evidence</h3>{activities.length===0?<p className="muted">No linked activity records were found.</p>:activities.map(a=><div className="review-activity" key={a.id}><div><b>{a.title}</b><span>{a.category_label} · {fmtDate(a.activity_date)}</span><small>{a.doi||a.journal_or_venue}</small>{a.evidence?.[0]&&<EvidenceDownload evidence={a.evidence[0]} />}</div><StatusBadge status={a.verification_status}/><div className="inline-actions"><button className="tiny-btn green" onClick={()=>verify(a.id,'VERIFIED')}>Verify</button><button className="tiny-btn red" onClick={()=>verify(a.id,'REJECTED')}>Reject</button></div></div>)}<label>Reviewer comments<textarea value={comments} onChange={e=>setComments(e.target.value)} rows="3" placeholder="Add feedback or explain the decision…"/></label></div><div className="modal-actions"><button className="secondary-btn" onClick={()=>decision('UNDER_REVIEW')} disabled={busy}>Mark under review</button><button className="secondary-btn" onClick={()=>decision('REVISION')} disabled={busy}>Request revision</button><button className="danger-btn" onClick={()=>decision('REJECTED')} disabled={busy}>Reject</button><button className="primary-btn" onClick={()=>decision('APPROVED')} disabled={busy}>Approve appraisal</button></div></div></div>}</>
+ return <><PageIntro title="Appraisal reviews" description="Review faculty submissions, verify activity evidence and record appraisal decisions."/><div className="review-tools"><div className="search-input"><Search size={17}/><input placeholder="Search faculty, employee code or department" value={search} onChange={e=>setSearch(e.target.value)} onKeyDown={e=>e.key==='Enter'&&(page===1?load():setPage(1))}/></div><select value={sort} onChange={e=>setSort(e.target.value)}><option value="-submitted_at">Newest submissions</option><option value="faculty__first_name">Faculty name A–Z</option><option value="faculty__employee_code">Employee code</option><option value="total_score">Score (low to high)</option></select><button className="secondary-btn" onClick={()=>page===1?load():setPage(1)}>Apply</button></div>{error&&<div className="alert error">{error}</div>}<div className="panel table-panel"><div className="table-wrap"><table><thead><tr><th>Faculty member</th><th>Department</th><th>Period</th><th>Submitted</th><th>Score</th><th>Status</th><th>Actions</th></tr></thead><tbody>{subs.map(s=><tr key={s.id}><td><b>{s.faculty_name}</b><small>{s.employee_code||'No employee code'}</small></td><td>{s.department}</td><td>{s.period_name}</td><td>{fmtDate(s.submitted_at)}</td><td>{moneyOrScore(s.total_score)}</td><td><StatusBadge status={s.status}/></td><td><div className="inline-actions"><button className="tiny-btn" onClick={()=>open(s)}>Review</button><button className="download-btn" onClick={()=>download(s.id)}><ArrowDownToLine size={14}/></button></div></td></tr>)}</tbody></table>{subs.length===0&&<EmptyState title="No appraisal submissions" description="Faculty submissions will appear here once they are submitted."/>}</div><div className="table-toolbar"><span className="hint">{pageInfo.count} submissions ? page {page}</span><div className="inline-actions"><button className="secondary-btn" disabled={!pageInfo.previous} onClick={()=>setPage(p=>Math.max(1,p-1))}>Previous</button><button className="secondary-btn" disabled={!pageInfo.next} onClick={()=>setPage(p=>p+1)}>Next</button></div></div></div>{selected&&<div className="modal-backdrop" onMouseDown={e=>e.target===e.currentTarget&&setSelected(null)}><div className="review-modal"><div className="modal-heading"><div><span className="eyebrow">APPRAISAL REVIEW</span><h2>{selected.faculty_name}</h2><p>{selected.employee_code} · {selected.department} · {selected.period_name}</p></div><button className="icon-button" onClick={()=>setSelected(null)}><X size={19}/></button></div><div className="modal-body"><div className="status-row"><span>Current status</span><StatusBadge status={selected.status}/></div><div className="status-row"><span>Indicative verified score</span><b>{moneyOrScore(selected.total_score)} points</b></div><h3>Activities and evidence</h3>{activities.length===0?<p className="muted">No linked activity records were found.</p>:activities.map(a=><div className="review-activity" key={a.id}><div><b>{a.title}</b><span>{a.category_label} · {fmtDate(a.activity_date)}</span><small>{a.doi||a.journal_or_venue}</small>{a.evidence?.length>0&&<div style={{marginTop:'6px'}}><EvidenceList evidenceList={a.evidence} onPreview={setPreviewItem}/></div>}</div><StatusBadge status={a.verification_status}/><div className="inline-actions"><button className="tiny-btn green" onClick={()=>verify(a.id,'VERIFIED')}>Verify</button><button className="tiny-btn red" onClick={()=>verify(a.id,'REJECTED')}>Reject</button></div></div>)}<label>Reviewer comments<textarea value={comments} onChange={e=>setComments(e.target.value)} rows="3" placeholder="Add feedback or explain the decision…"/></label></div><div className="modal-actions"><button className="secondary-btn" onClick={()=>decision('UNDER_REVIEW')} disabled={busy}>Mark under review</button><button className="secondary-btn" onClick={()=>decision('REVISION')} disabled={busy}>Request revision</button><button className="danger-btn" onClick={()=>decision('REJECTED')} disabled={busy}>Reject</button><button className="primary-btn" onClick={()=>decision('APPROVED')} disabled={busy}>Approve appraisal</button></div></div></div>}<EvidencePreviewModal evidence={previewItem} onClose={()=>setPreviewItem(null)}/></>
 }
 
 function StatusBadge({status}){const map={VERIFIED:['Verified','good'],APPROVED:['Approved','good'],PENDING:['Pending','warn'],SUBMITTED:['Submitted','info'],UNDER_REVIEW:['Under review','warn'],REVISION:['Revision requested','orange'],REJECTED:['Rejected','bad']};const [label,cls]=map[status]||[status||'Not submitted','neutral'];return <span className={`status-badge ${cls}`}>{label}</span>}
-function EvidenceDownload({evidence}){
- const [busy,setBusy]=useState(false);const [error,setError]=useState('')
+
+async function triggerAuthorizedDownload(evidence){
+ const {data}=await api.get(`evidence/${evidence.id}/download/`,{responseType:'blob'})
+ const url=URL.createObjectURL(data)
+ const link=document.createElement('a')
+ link.href=url
+ link.download=evidence.original_name||'evidence'
+ link.click()
+ if(typeof URL.revokeObjectURL==='function')URL.revokeObjectURL(url)
+}
+
+function EvidenceRow({evidence,onPreview,canRemove=false,onRemove}){
+ const [busy,setBusy]=useState(false)
+ const [error,setError]=useState('')
+ const name=evidence.original_name||'Document'
+ const typeLabel=evidenceTypeLabel(evidence)
+ const previewable=isEvidencePreviewable(evidence)
+
  const download=async()=>{
   setBusy(true);setError('')
   try{
-   const {data}=await api.get(`evidence/${evidence.id}/download/`,{responseType:'blob'})
-   const url=URL.createObjectURL(data)
-   const link=document.createElement('a')
-   link.href=url
-   link.download=evidence.original_name||'evidence'
-   link.click()
-   URL.revokeObjectURL(url)
+   await triggerAuthorizedDownload(evidence)
   }catch(err){
    const st=err.response?.status
    if(st===403)setError('Not authorized to download this file.')
@@ -761,8 +871,108 @@ function EvidenceDownload({evidence}){
    else setError('Download failed. Try again.')
   }finally{setBusy(false)}
  }
- return <span className="evidence-download-wrap"><button type="button" className="secondary-btn" onClick={download} disabled={busy}>{busy?'Downloading…':'View evidence'}</button>{error&&<small className="error-text" role="alert" style={{display:'block',color:'#b91c1c',marginTop:'4px'}}>{error}</small>}</span>
+
+ return <div className="evidence-row-wrap">
+  <div className="evidence-item">
+   <div className="evidence-meta">
+    <span className="file-type-pill">{typeLabel}</span>
+    <span className="evidence-name" title={name}>{name}</span>
+   </div>
+   <div className="inline-actions">
+    {previewable&&onPreview&&<button type="button" className="tiny-btn" onClick={()=>onPreview(evidence)} aria-label={`Preview ${name}`}><Eye size={11}/> Preview</button>}
+    <button type="button" className="download-btn" onClick={download} disabled={busy} aria-label={`Download ${name}`}><ArrowDownToLine size={12}/> {busy?'…':'Download'}</button>
+    {canRemove&&onRemove&&<button type="button" className="tiny-btn red" onClick={()=>onRemove(evidence)} aria-label={`Remove ${name}`}><Trash2 size={11}/></button>}
+   </div>
+  </div>
+  {error&&<small className="field-error" role="alert" style={{display:'block',marginTop:'2px'}}>{error}</small>}
+ </div>
 }
+
+function EvidenceList({evidenceList,onPreview,canRemove=false,onRemove}){
+ if(!evidenceList?.length)return null
+ return <div className="evidence-list">
+  {evidenceList.map(ev=><EvidenceRow key={ev.id} evidence={ev} onPreview={onPreview} canRemove={canRemove} onRemove={onRemove}/>)}
+ </div>
+}
+
+function EvidencePreviewModal({evidence,onClose}){
+ const [previewUrl,setPreviewUrl]=useState('')
+ const [loading,setLoading]=useState(false)
+ const [error,setError]=useState('')
+ const [downloading,setDownloading]=useState(false)
+
+ useEffect(()=>{
+  if(!evidence){
+   setPreviewUrl('')
+   setError('')
+   return
+  }
+  let active=true
+  let objectUrl=''
+  setLoading(true)
+  setError('')
+  setPreviewUrl('')
+  api.get(`evidence/${evidence.id}/preview/`,{responseType:'blob'})
+   .then(({data})=>{
+    if(!active)return
+    const typeLabel=evidenceTypeLabel(evidence)
+    const fallbackMime=typeLabel==='PDF'?'application/pdf':(typeLabel==='PNG'?'image/png':'image/jpeg')
+    const mime=evidence.content_type||data?.type||fallbackMime
+    const blob=data instanceof Blob?new Blob([data],{type:mime}):new Blob([data],{type:fallbackMime})
+    objectUrl=URL.createObjectURL(blob)
+    setPreviewUrl(objectUrl)
+   })
+   .catch(err=>{
+    if(!active)return
+    const st=err.response?.status
+    if(st===403)setError('Not authorized to preview this file.')
+    else if(st===401)setError('Sign in to access this file.')
+    else if(st===404)setError('Evidence file not found.')
+    else setError('Preview could not be loaded.')
+   })
+   .finally(()=>{
+    if(active)setLoading(false)
+   })
+  return ()=>{
+   active=false
+   if(objectUrl&&typeof URL.revokeObjectURL==='function')URL.revokeObjectURL(objectUrl)
+  }
+ },[evidence])
+
+ if(!evidence)return null
+ const name=evidence.original_name||'Document'
+ const typeLabel=evidenceTypeLabel(evidence)
+ const handleDownload=async()=>{
+  setDownloading(true)
+  try{await triggerAuthorizedDownload(evidence)}catch{setError('Download failed. Try again.')}finally{setDownloading(false)}
+ }
+
+ return <div className="modal-backdrop" style={{zIndex:20}} onMouseDown={e=>e.target===e.currentTarget&&onClose()}>
+  <div className="review-modal" role="dialog" aria-modal="true" aria-label={`Preview ${name}`}>
+   <div className="modal-heading">
+    <div>
+     <span className="eyebrow">EVIDENCE PREVIEW</span>
+     <h2>{name}</h2>
+     <p><span className="file-type-pill">{typeLabel}</span> Authorized inline preview</p>
+    </div>
+    <button type="button" className="icon-button" onClick={onClose} aria-label="Close preview"><X size={19}/></button>
+   </div>
+   <div className="modal-body">
+    {loading&&<div className="loading-card">Loading secure preview…</div>}
+    {error&&<div className="alert error" role="alert">{error}</div>}
+    {!loading&&!error&&previewUrl&&(typeLabel==='PDF'
+     ?<iframe className="evidence-preview-frame" src={previewUrl} title={name}/>
+     :<div className="evidence-preview-img-wrap"><img className="evidence-preview-img" src={previewUrl} alt={name}/></div>
+    )}
+   </div>
+   <div className="modal-actions">
+    <button type="button" className="secondary-btn" onClick={onClose}>Close</button>
+    <button type="button" className="primary-btn" onClick={handleDownload} disabled={downloading}><ArrowDownToLine size={15}/> {downloading?'Downloading…':'Download file'}</button>
+   </div>
+  </div>
+ </div>
+}
+
 function EmptyState({title,description}){return <div className="empty-state"><div className="empty-icon"><FileText size={22}/></div><b>{title}</b><p>{description}</p></div>}
 
 export default App

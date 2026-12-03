@@ -1,7 +1,7 @@
 from django.urls import include, path
 from rest_framework.routers import DefaultRouter
 from rest_framework_simplejwt.views import TokenRefreshView
-from .views import HealthCheckView, RegisterView, VerifyEmailView, ResendVerificationView, PasswordResetRequestView, PasswordResetConfirmView, SecureTokenObtainPairView, MeView, PrivacyExportView, ActivityViewSet, EvidenceUploadView, EvidenceDownloadView, PeriodViewSet, CriterionViewSet, AppraisalPolicyViewSet, SubmissionViewSet, ScoreView, AuditIntegrityView, DashboardView, NotificationViewSet, CrossrefSearchView, ImportCrossrefView, SubmissionPdfView, OrcidSearchView, OrcidProfileView, GoogleSSOStartView, GoogleSSOCallbackView, GoogleSSOCompleteView, UserViewSet
+from .views import HealthCheckView, RegisterView, VerifyEmailView, ResendVerificationView, PasswordResetRequestView, PasswordResetConfirmView, SecureTokenObtainPairView, MeView, PrivacyExportView, ActivityViewSet, EvidenceUploadView, EvidenceDownloadView, EvidencePreviewView, EvidenceDetailView, PeriodViewSet, CriterionViewSet, AppraisalPolicyViewSet, SubmissionViewSet, ScoreView, AuditIntegrityView, DashboardView, NotificationViewSet, CrossrefSearchView, ImportCrossrefView, SubmissionPdfView, OrcidSearchView, OrcidProfileView, GoogleSSOStartView, GoogleSSOCallbackView, GoogleSSOCompleteView, UserViewSet
 
 router = DefaultRouter()
 router.register("activities", ActivityViewSet, basename="activity")
@@ -28,6 +28,8 @@ urlpatterns = [
     path("dashboard/", DashboardView.as_view(), name="dashboard"),
     path("score/", ScoreView.as_view(), name="score"),
     path("activities/<int:activity_id>/evidence/", EvidenceUploadView.as_view(), name="evidence-upload"),
+    path("evidence/<int:evidence_id>/", EvidenceDetailView.as_view(), name="evidence-detail"),
+    path("evidence/<int:evidence_id>/preview/", EvidencePreviewView.as_view(), name="evidence-preview"),
     path("evidence/<int:evidence_id>/download/", EvidenceDownloadView.as_view(), name="evidence-download"),
     path("audit/integrity/", AuditIntegrityView.as_view(), name="audit-integrity"),
     path("research/crossref/", CrossrefSearchView.as_view(), name="crossref-search"),

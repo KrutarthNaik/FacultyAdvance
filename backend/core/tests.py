@@ -1385,6 +1385,124 @@ class EvidenceSecurityTests(APITestCase):
         self.client.logout()
         res = self.client.get(f"/api/evidence/{evidence.id}/download/")
         self.assertEqual(res.status_code, 401)
+        preview_res = self.client.get(f"/api/evidence/{evidence.id}/preview/")
+        self.assertEqual(preview_res.status_code, 401)
+
+    def test_multiple_evidence_upload_metadata_and_no_public_media_exposure(self):
+        self.client.force_authenticate(self.cs_faculty)
+        pdf_file = SimpleUploadedFile("certificate.pdf", b"%PDF-1.4 cert\n%%EOF", content_type="application/pdf")
+        png_file = SimpleUploadedFile("award_photo.png", self._create_image_bytes("PNG"), content_type="image/png")
+
+        res = self.client.post(
+            f"/api/activities/{self.activity.id}/evidence/",
+            {"files": [pdf_file, png_file]},
+            format="multipart",
+        )
+        self.assertEqual(res.status_code, 201)
+        self.assertEqual(res.data["count"], 2)
+
+        act_res = self.client.get(f"/api/activities/{self.activity.id}/")
+        self.assertEqual(act_res.status_code, 200)
+        evidence_list = act_res.data["evidence"]
+        self.assertEqual(len(evidence_list), 2)
+
+        by_name = {item["original_name"]: item for item in evidence_list}
+        self.assertEqual(by_name["certificate.pdf"]["file_type"], "PDF")
+        self.assertEqual(by_name["certificate.pdf"]["content_type"], "application/pdf")
+        self.assertTrue(by_name["certificate.pdf"]["previewable"])
+        self.assertEqual(by_name["award_photo.png"]["file_type"], "PNG")
+        self.assertTrue(by_name["award_photo.png"]["previewable"])
+
+        for item in evidence_list:
+            self.assertIn(f"/api/evidence/{item['id']}/download/", item["file"])
+            self.assertIn(f"/api/evidence/{item['id']}/preview/", item["preview_url"])
+            self.assertNotIn("/media/", item["file"])
+            self.assertNotIn("/media/", item["preview_url"])
+
+    def test_declared_content_type_and_empty_file_validation(self):
+        self.client.force_authenticate(self.cs_faculty)
+
+        wrong_mime = SimpleUploadedFile("valid.pdf", b"%PDF-1.4 content", content_type="text/html")
+        res_mime = self.client.post(
+            f"/api/activities/{self.activity.id}/evidence/",
+            {"file": wrong_mime},
+            format="multipart",
+        )
+        self.assertEqual(res_mime.status_code, 400)
+        self.assertIn("content type", res_mime.data["detail"].lower())
+
+        empty_pdf = SimpleUploadedFile("empty.pdf", b"", content_type="application/pdf")
+        res_empty = self.client.post(
+            f"/api/activities/{self.activity.id}/evidence/",
+            {"file": empty_pdf},
+            format="multipart",
+        )
+        self.assertEqual(res_empty.status_code, 400)
+        self.assertIn("empty", res_empty.data["detail"].lower())
+
+        # Unauthorized users (other faculty and HOD) cannot upload onto cs_faculty's activity
+        for actor in (self.math_faculty, self.cs_hod):
+            self.client.force_authenticate(actor)
+            denied = self.client.post(
+                f"/api/activities/{self.activity.id}/evidence/",
+                {"file": SimpleUploadedFile("x.pdf", b"%PDF-1.4 ok", content_type="application/pdf")},
+                format="multipart",
+            )
+            self.assertEqual(denied.status_code, 403)
+
+    def test_preview_permissions_and_unlocked_evidence_deletion(self):
+        pdf_file = SimpleUploadedFile("preview_doc.pdf", b"%PDF-1.4 preview content", content_type="application/pdf")
+        evidence = EvidenceDocument.objects.create(
+            activity=self.activity,
+            file=pdf_file,
+            original_name="preview_doc.pdf",
+        )
+
+        # Owner, same-department HOD, and Admin can preview inline with nosniff & private cache headers
+        for allowed_user in (self.cs_faculty, self.cs_hod, self.admin):
+            self.client.force_authenticate(allowed_user)
+            prev = self.client.get(f"/api/evidence/{evidence.id}/preview/")
+            self.assertEqual(prev.status_code, 200)
+            self.assertIn("inline", prev["Content-Disposition"])
+            self.assertEqual(prev["X-Content-Type-Options"], "nosniff")
+            self.assertEqual(prev["Cache-Control"], "private, no-store")
+            list(prev.streaming_content)
+
+        # Other faculty and other-department HOD are denied preview
+        for denied_user in (self.math_faculty, self.math_hod):
+            self.client.force_authenticate(denied_user)
+            prev = self.client.get(f"/api/evidence/{evidence.id}/preview/")
+            self.assertEqual(prev.status_code, 403)
+
+        # Other faculty and HOD cannot delete evidence
+        for denied_actor in (self.math_faculty, self.cs_hod):
+            self.client.force_authenticate(denied_actor)
+            del_denied = self.client.delete(f"/api/evidence/{evidence.id}/")
+            self.assertEqual(del_denied.status_code, 403)
+
+        # Locked submission blocks faculty from deleting evidence (409)
+        period = AppraisalPeriod.objects.create(
+            name="2026 Evidence Lock",
+            start_date=date(2026, 1, 1),
+            end_date=date(2026, 12, 31),
+            is_active=True,
+        )
+        submission = AppraisalSubmission.objects.create(
+            faculty=self.cs_faculty,
+            period=period,
+            status=AppraisalSubmission.Status.SUBMITTED,
+            total_score=0,
+        )
+        self.client.force_authenticate(self.cs_faculty)
+        locked_del = self.client.delete(f"/api/evidence/{evidence.id}/")
+        self.assertEqual(locked_del.status_code, 409)
+
+        # When unlocked (REVISION), owning faculty can delete evidence
+        submission.status = AppraisalSubmission.Status.REVISION
+        submission.save()
+        unlocked_del = self.client.delete(f"/api/evidence/{evidence.id}/")
+        self.assertEqual(unlocked_del.status_code, 204)
+        self.assertFalse(EvidenceDocument.objects.filter(pk=evidence.id).exists())
 
 
 class DepartmentSecurityTests(APITestCase):

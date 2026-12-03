@@ -582,6 +582,145 @@ class ActivityViewSet(viewsets.ModelViewSet):
         )
         return Response(ActivitySerializer(activity).data)
 
+ALLOWED_EVIDENCE_CONTENT_TYPES = {
+    "pdf": {"application/pdf", "application/x-pdf", "application/octet-stream", ""},
+    "png": {"image/png", "image/x-png", "application/octet-stream", ""},
+    "jpg": {"image/jpeg", "image/jpg", "image/pjpeg", "application/octet-stream", ""},
+    "jpeg": {"image/jpeg", "image/jpg", "image/pjpeg", "application/octet-stream", ""},
+}
+
+EVIDENCE_RESPONSE_CONTENT_TYPES = {
+    "pdf": "application/pdf",
+    "png": "image/png",
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+}
+
+
+def _check_evidence_read_access(user, evidence):
+    faculty = evidence.activity.faculty
+    if user.role == "FACULTY" and faculty.pk != user.pk:
+        return Response({"detail": "You can only access evidence for your own activities."}, status=403)
+    if user.role == "HOD" and faculty.department != user.department:
+        return Response({"detail": "You can only access evidence for faculty in your department."}, status=403)
+    if user.role not in ("FACULTY", "HOD", "ADMIN") and not user.is_superuser:
+        return Response({"detail": "Not allowed."}, status=403)
+    return None
+
+
+def _stream_evidence_response(request, evidence_id, *, as_attachment):
+    evidence = get_object_or_404(
+        EvidenceDocument.objects.select_related("activity__faculty"),
+        pk=evidence_id,
+    )
+    denied = _check_evidence_read_access(request.user, evidence)
+    if denied is not None:
+        return denied
+
+    ext = (
+        (evidence.original_name or evidence.file.name).rsplit(".", 1)[-1].lower()
+        if "." in (evidence.original_name or evidence.file.name)
+        else ""
+    )
+    content_type = EVIDENCE_RESPONSE_CONTENT_TYPES.get(ext, "application/octet-stream")
+    if not as_attachment and ext not in EVIDENCE_RESPONSE_CONTENT_TYPES:
+        return Response({"detail": "Inline preview is not supported for this file type."}, status=400)
+
+    record_audit_event(
+        actor=request.user,
+        event_type="evidence_downloaded" if as_attachment else "evidence_previewed",
+        instance=evidence,
+        details={"activity_id": evidence.activity_id},
+    )
+    try:
+        file_handle = evidence.file.open("rb")
+    except (FileNotFoundError, OSError, ValueError):
+        return Response({"detail": "Evidence file not found."}, status=status.HTTP_404_NOT_FOUND)
+
+    response = FileResponse(
+        file_handle,
+        as_attachment=as_attachment,
+        filename=evidence.original_name or "evidence",
+        content_type=content_type,
+    )
+    response["X-Content-Type-Options"] = "nosniff"
+    response["Cache-Control"] = "private, no-store"
+    if not as_attachment:
+        response["Content-Security-Policy"] = "default-src 'none'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'unsafe-inline'; sandbox"
+    return response
+
+
+def _validate_single_evidence_upload(upload, max_upload_bytes):
+    if upload.size <= 0:
+        return None, None, Response({"detail": "Uploaded file cannot be empty."}, status=400)
+    if upload.size > max_upload_bytes:
+        max_upload_mb = max_upload_bytes // (1024 * 1024)
+        return None, None, Response(
+            {"detail": f"File must be {max_upload_mb} MB or smaller."},
+            status=400,
+        )
+
+    original_raw_name = upload.name or ""
+    clean_name = os.path.basename(original_raw_name)
+    if "." not in clean_name:
+        return None, None, Response({"detail": "Only PDF, PNG, JPG, and JPEG files are supported."}, status=400)
+    extension = clean_name.rsplit(".", 1)[-1].lower()
+    if extension not in ALLOWED_EVIDENCE_CONTENT_TYPES:
+        return None, None, Response({"detail": "Only PDF, PNG, JPG, and JPEG files are supported."}, status=400)
+
+    declared_type = (getattr(upload, "content_type", "") or "").split(";")[0].strip().lower()
+    if declared_type not in ALLOWED_EVIDENCE_CONTENT_TYPES[extension]:
+        return None, None, Response(
+            {"detail": f"File content type ({declared_type}) does not match .{extension} format."},
+            status=400,
+        )
+
+    header = upload.read(1024)
+    upload.seek(0)
+
+    if extension == "pdf":
+        if not header.startswith(b"%PDF-"):
+            return None, None, Response(
+                {"detail": "The uploaded PDF file is invalid or corrupted (missing %PDF- signature)."},
+                status=400,
+            )
+    else:
+        try:
+            image = Image.open(upload)
+            image.verify()
+            image_format = (image.format or "").upper()
+        except Exception:
+            return None, None, Response(
+                {"detail": "The uploaded image file is invalid or corrupted."},
+                status=400,
+            )
+        finally:
+            upload.seek(0)
+
+        if extension == "png" and image_format != "PNG":
+            return None, None, Response(
+                {"detail": f"File extension (.png) does not match the image content ({image_format.lower()})."},
+                status=400,
+            )
+        if extension in {"jpg", "jpeg"} and image_format != "JPEG":
+            return None, None, Response(
+                {"detail": f"File extension (.{extension}) does not match the image content ({image_format.lower()})."},
+                status=400,
+            )
+
+    try:
+        if not scan_uploaded_file(upload):
+            return None, None, Response({"detail": "Uploaded file failed malware scanning."}, status=400)
+    except RuntimeError:
+        logger.exception("Malware scan failed for evidence upload.")
+        return None, None, Response({"detail": "Malware scan is unavailable; upload rejected."}, status=503)
+    finally:
+        upload.seek(0)
+
+    sanitized_original_name = get_valid_filename(clean_name) or f"evidence.{extension}"
+    return extension, sanitized_original_name, None
+
+
 class EvidenceUploadView(generics.CreateAPIView):
     permission_classes = [IsAuthenticated]
     serializer_class = EvidenceSerializer
@@ -589,136 +728,100 @@ class EvidenceUploadView(generics.CreateAPIView):
 
     def post(self, request, activity_id):
         activity = get_object_or_404(Activity, pk=activity_id)
-        if activity.faculty_id != request.user.id and request.user.role not in ("HOD", "ADMIN") and not request.user.is_superuser:
-            return Response({"detail": "Not allowed."}, status=403)
-        if request.user.role == "HOD" and activity.faculty.department != request.user.department:
-            return Response({"detail": "Not allowed."}, status=403)
+        if activity.faculty_id != request.user.id and request.user.role != "ADMIN" and not request.user.is_superuser:
+            return Response({"detail": "You can only upload evidence to your own activities."}, status=403)
         if request.user.role == "FACULTY" and is_activity_locked_for_faculty(activity.faculty, activity.activity_date):
             return Response(
                 {"detail": "Evidence cannot be uploaded because the appraisal for this period has already been submitted."},
                 status=status.HTTP_409_CONFLICT,
             )
-        upload = request.FILES.get("file")
-        if not upload:
-            return Response({"detail": "Select a file."}, status=400)
 
-        from django.conf import settings
+        uploads = request.FILES.getlist("files") or request.FILES.getlist("file")
+        if not uploads:
+            return Response({"detail": "Select at least one file."}, status=400)
+
         max_upload_bytes = getattr(settings, "EVIDENCE_UPLOAD_MAX_BYTES", 10 * 1024 * 1024)
-        if upload.size > max_upload_bytes:
-            max_upload_mb = max_upload_bytes // (1024 * 1024)
-            return Response(
-                {"detail": f"File must be {max_upload_mb} MB or smaller."},
-                status=400,
+        validated_items = []
+        for upload in uploads:
+            extension, sanitized_original_name, err_response = _validate_single_evidence_upload(
+                upload, max_upload_bytes
             )
+            if err_response is not None:
+                return err_response
+            validated_items.append((upload, extension, sanitized_original_name))
 
-        original_raw_name = upload.name or ""
-        clean_name = os.path.basename(original_raw_name)
-        if "." not in clean_name:
-            return Response({"detail": "Only PDF, PNG, JPG, and JPEG files are supported."}, status=400)
-        extension = clean_name.rsplit(".", 1)[-1].lower()
-        if extension not in {"pdf", "png", "jpg", "jpeg"}:
-            return Response({"detail": "Only PDF, PNG, JPG, and JPEG files are supported."}, status=400)
-
-        header = upload.read(1024)
-        upload.seek(0)
-
-        if extension == "pdf":
-            if not header.startswith(b"%PDF-"):
-                return Response(
-                    {"detail": "The uploaded PDF file is invalid or corrupted (missing %PDF- signature)."},
-                    status=400,
+        created_records = []
+        with transaction.atomic():
+            for upload, extension, sanitized_original_name in validated_items:
+                upload.name = f"{uuid.uuid4().hex}.{extension}"
+                evidence = EvidenceDocument.objects.create(
+                    activity=activity,
+                    file=upload,
+                    original_name=sanitized_original_name,
                 )
-        elif extension in {"png", "jpg", "jpeg"}:
-            try:
-                image = Image.open(upload)
-                image.verify()
-                image_format = (image.format or "").upper()
-            except Exception:
-                return Response(
-                    {"detail": "The uploaded image file is invalid or corrupted."},
-                    status=400,
+                record_audit_event(
+                    actor=request.user,
+                    event_type="evidence_uploaded",
+                    instance=evidence,
+                    details={"activity_id": activity.pk, "file_name": evidence.original_name},
                 )
-            finally:
-                upload.seek(0)
+                created_records.append(evidence)
 
-            if extension == "png" and image_format != "PNG":
-                return Response(
-                    {"detail": f"File extension (.png) does not match the image content ({image_format.lower()})."},
-                    status=400,
-                )
-            if extension in {"jpg", "jpeg"} and image_format != "JPEG":
-                return Response(
-                    {"detail": f"File extension (.{extension}) does not match the image content ({image_format.lower()})."},
-                    status=400,
-                )
-
-        try:
-            if not scan_uploaded_file(upload):
-                return Response({"detail": "Uploaded file failed malware scanning."}, status=400)
-        except RuntimeError:
-            logger.exception("Malware scan failed for evidence upload by user %s.", request.user.pk)
-            return Response({"detail": "Malware scan is unavailable; upload rejected."}, status=503)
-        finally:
-            upload.seek(0)
-
-        sanitized_original_name = get_valid_filename(clean_name) or f"evidence.{extension}"
-        storage_filename = f"{uuid.uuid4().hex}.{extension}"
-        upload.name = storage_filename
-
-        evidence = EvidenceDocument.objects.create(
-            activity=activity,
-            file=upload,
-            original_name=sanitized_original_name,
+        serialized = EvidenceSerializer(
+            created_records, many=True, context={"request": request}
+        ).data
+        if len(serialized) == 1 and "files" not in request.FILES:
+            return Response(serialized[0], status=201)
+        return Response(
+            {
+                **serialized[0],
+                "files": serialized,
+                "count": len(serialized),
+            },
+            status=201,
         )
-        record_audit_event(
-            actor=request.user,
-            event_type="evidence_uploaded",
-            instance=evidence,
-            details={"activity_id": activity.pk, "file_name": evidence.original_name},
-        )
-        return Response(EvidenceSerializer(evidence, context={"request": request}).data, status=201)
+
 
 class EvidenceDownloadView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, evidence_id):
+        return _stream_evidence_response(request, evidence_id, as_attachment=True)
+
+
+class EvidencePreviewView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, evidence_id):
+        return _stream_evidence_response(request, evidence_id, as_attachment=False)
+
+
+class EvidenceDetailView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def delete(self, request, evidence_id):
         evidence = get_object_or_404(
             EvidenceDocument.objects.select_related("activity__faculty"),
             pk=evidence_id,
         )
-        faculty = evidence.activity.faculty
-        if request.user.role == "FACULTY" and faculty.pk != request.user.pk:
-            return Response({"detail": "You can only download evidence for your own activities."}, status=403)
-        if request.user.role == "HOD" and faculty.department != request.user.department:
-            return Response({"detail": "You can only download evidence for faculty in your department."}, status=403)
-        if request.user.role not in ("FACULTY", "HOD", "ADMIN") and not request.user.is_superuser:
-            return Response({"detail": "Not allowed."}, status=403)
+        activity = evidence.activity
+        if activity.faculty_id != request.user.pk and request.user.role != "ADMIN" and not request.user.is_superuser:
+            return Response({"detail": "You can only remove evidence from your own activities."}, status=403)
+        if request.user.role == "FACULTY" and is_activity_locked_for_faculty(activity.faculty, activity.activity_date):
+            return Response(
+                {"detail": "Evidence cannot be removed because the appraisal for this period has been submitted."},
+                status=status.HTTP_409_CONFLICT,
+            )
         record_audit_event(
             actor=request.user,
-            event_type="evidence_downloaded",
+            event_type="evidence_deleted",
             instance=evidence,
-            details={"activity_id": evidence.activity_id},
+            details={"activity_id": activity.pk, "file_name": evidence.original_name},
         )
-        try:
-            file_handle = evidence.file.open("rb")
-        except (FileNotFoundError, OSError, ValueError):
-            return Response({"detail": "Evidence file not found."}, status=status.HTTP_404_NOT_FOUND)
-
-        ext = (evidence.original_name or evidence.file.name).rsplit(".", 1)[-1].lower()
-        content_type_map = {
-            "pdf": "application/pdf",
-            "png": "image/png",
-            "jpg": "image/jpeg",
-            "jpeg": "image/jpeg",
-        }
-        content_type = content_type_map.get(ext, "application/octet-stream")
-
-        return FileResponse(
-            file_handle,
-            as_attachment=True,
-            filename=evidence.original_name or "evidence",
-            content_type=content_type,
-        )
+        if evidence.file:
+            evidence.file.delete(save=False)
+        evidence.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
 class PeriodViewSet(ModelViewSet):
     serializer_class = PeriodSerializer
