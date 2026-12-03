@@ -938,12 +938,13 @@ class AppraisalPolicyViewSet(ModelViewSet):
 
 class SubmissionViewSet(viewsets.ReadOnlyModelViewSet):
     serializer_class = SubmissionSerializer
+    permission_classes = [IsAuthenticated]
     filter_backends = [filters.SearchFilter, filters.OrderingFilter]
     search_fields = ["faculty__first_name", "faculty__last_name", "faculty__employee_code", "faculty__department"]
     ordering_fields = ["faculty__first_name", "faculty__employee_code", "submitted_at", "total_score", "status"]
     def get_queryset(self):
         user = self.request.user
-        qs = AppraisalSubmission.objects.select_related("faculty", "period").prefetch_related("reviews", "snapshots")
+        qs = AppraisalSubmission.objects.select_related("faculty", "period").prefetch_related("reviews__reviewer", "snapshots")
         if user.is_superuser or user.role == "ADMIN":
             pass
         elif user.role == "HOD":
@@ -1087,7 +1088,12 @@ class DashboardView(APIView):
             submissions = AppraisalSubmission.objects.filter(faculty=user)
             period = get_active_appraisal_period()
             score = calculate_appraisal(user, period)
-            data = {"role": user.role, "activity_count": activities.count(), "verified_activities": activities.filter(verification_status="VERIFIED").count(), "publication_count": activities.filter(category="PUBLICATION").count(), "project_count": activities.filter(category="PROJECT").count(), "submission_count": submissions.count(), "latest_submission": SubmissionSerializer(submissions.first()).data if submissions.exists() else None, "score": score}
+            latest_sub = (
+                submissions.select_related("faculty", "period")
+                .prefetch_related("reviews__reviewer", "snapshots")
+                .first()
+            )
+            data = {"role": user.role, "activity_count": activities.count(), "verified_activities": activities.filter(verification_status="VERIFIED").count(), "publication_count": activities.filter(category="PUBLICATION").count(), "project_count": activities.filter(category="PROJECT").count(), "submission_count": submissions.count(), "latest_submission": SubmissionSerializer(latest_sub).data if latest_sub else None, "score": score}
         else:
             submissions = AppraisalSubmission.objects.all()
             activities = Activity.objects.all()

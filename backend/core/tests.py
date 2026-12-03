@@ -1995,6 +1995,112 @@ class AppraisalRevisionWorkflowTests(APITestCase):
         )
         self.assertEqual(res.status_code, 409)
 
+    def test_faculty_review_history_permissions_ordering_and_immutability(self):
+        from .models import Review
+        from django.core.exceptions import ValidationError as DjangoValidationError
+
+        other_faculty = User.objects.create_user(
+            username="other_faculty_rev",
+            email="other_faculty_rev@example.com",
+            password="StrongPassword123!",
+            role=User.Role.FACULTY,
+            department=self.dept_cs,
+            employee_code="EMP-REV-02",
+        )
+
+        # Unauthenticated access is blocked
+        self.assertEqual(self.client.get("/api/submissions/").status_code, 401)
+
+        # 1. Faculty submits v1
+        self.client.force_authenticate(self.faculty)
+        sub_res = self.client.post(
+            "/api/submissions/submit/",
+            {"faculty_statement": "Initial v1 submission"},
+            format="json",
+        )
+        self.assertEqual(sub_res.status_code, 201)
+        sub_id = sub_res.data["id"]
+
+        # 2. HOD marks UNDER_REVIEW, then requests REVISION #1
+        self.client.force_authenticate(self.hod_cs)
+        self.client.post(
+            f"/api/submissions/{sub_id}/review/",
+            {"decision": "UNDER_REVIEW", "comments": "Initial screening started."},
+            format="json",
+        )
+        self.client.post(
+            f"/api/submissions/{sub_id}/review/",
+            {"decision": "REVISION", "comments": "Please attach FDP attendance certificate."},
+            format="json",
+        )
+
+        # 3. Faculty resubmits v2 -> HOD requests REVISION #2 -> Faculty resubmits v3 -> Admin APPROVES
+        self.client.force_authenticate(self.faculty)
+        self.assertEqual(
+            self.client.post(
+                "/api/submissions/submit/",
+                {"faculty_statement": "Uploaded FDP certificate (v2)"},
+                format="json",
+            ).status_code,
+            200,
+        )
+        self.client.force_authenticate(self.hod_cs)
+        self.client.post(
+            f"/api/submissions/{sub_id}/review/",
+            {"decision": "REVISION", "comments": "Also clarify journal volume number."},
+            format="json",
+        )
+        self.client.force_authenticate(self.faculty)
+        self.assertEqual(
+            self.client.post(
+                "/api/submissions/submit/",
+                {"faculty_statement": "Added journal volume number (v3)"},
+                format="json",
+            ).status_code,
+            200,
+        )
+        self.client.force_authenticate(self.admin)
+        final_res = self.client.post(
+            f"/api/submissions/{sub_id}/review/",
+            {"decision": "APPROVED", "comments": "All revisions verified and approved."},
+            format="json",
+        )
+        self.assertEqual(final_res.status_code, 200)
+
+        # 4. Owning faculty retrieves full review history & snapshots in deterministic order
+        self.client.force_authenticate(self.faculty)
+        detail_res = self.client.get(f"/api/submissions/{sub_id}/")
+        self.assertEqual(detail_res.status_code, 200)
+        self.assertEqual(detail_res.data["status"], "APPROVED")
+        reviews = detail_res.data["reviews"]
+        self.assertEqual(
+            [r["decision"] for r in reviews],
+            ["APPROVED", "REVISION", "REVISION", "UNDER_REVIEW"],
+        )
+        self.assertEqual(reviews[0]["reviewer_name"], "admin_rev")
+        self.assertEqual(reviews[0]["decision_label"], "Approved")
+        self.assertEqual(reviews[0]["comments"], "All revisions verified and approved.")
+        self.assertTrue(all(r.get("created_at") for r in reviews))
+        self.assertEqual(len(detail_res.data["snapshots"]), 3)
+
+        # 5. Another faculty member and out-of-department HOD cannot access this history
+        self.client.force_authenticate(other_faculty)
+        other_list = self.client.get("/api/submissions/")
+        self.assertEqual(other_list.status_code, 200)
+        self.assertEqual(other_list.data["results"], [])
+        self.assertEqual(self.client.get(f"/api/submissions/{sub_id}/").status_code, 404)
+
+        self.client.force_authenticate(self.hod_other)
+        self.assertEqual(self.client.get(f"/api/submissions/{sub_id}/").status_code, 404)
+
+        # 6. Historical Review rows cannot be overwritten or deleted in place
+        existing_review = Review.objects.filter(submission_id=sub_id).first()
+        existing_review.comments = "Tampered comment"
+        with self.assertRaises(DjangoValidationError):
+            existing_review.save()
+        with self.assertRaises(DjangoValidationError):
+            existing_review.delete()
+
 
 class AppraisalScoreSnapshotTests(APITestCase):
     """

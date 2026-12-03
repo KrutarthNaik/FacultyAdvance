@@ -340,7 +340,7 @@ function Dashboard({user,notifications=[],unreadCount=0,notifBusy='',onMarkRead,
  const faculty=user.role==='FACULTY'
  const handleMarkRead=async id=>{setNotifError('');try{await onMarkRead?.(id)}catch{setNotifError('Could not update this notification.')}}
  const handleMarkAll=async()=>{setNotifError('');try{await onMarkAllRead?.()}catch{setNotifError('Could not mark notifications as read.')}}
- return <><div className="welcome-banner"><div><span className="eyebrow light-text">YOUR ACADEMIC WORKSPACE</span><h2>Good to see you, {user.first_name || user.username}.</h2><p>{faculty?'Keep your academic contributions current and your appraisal ready.':'Review faculty contributions and keep the appraisal process moving.'}</p></div><div className="banner-art"><GraduationCap size={62}/></div></div>{error&&<div className="alert error">{error}</div>}{!data?<div className="loading-card">Loading dashboard…</div>:<><div className="stats-grid">{faculty?<><StatCard label="Activities recorded" value={data.activity_count} caption={`${data.verified_activities} verified`} icon={ActivityIcon}/><StatCard label="Publications" value={data.publication_count} caption="Research records" icon={BookOpen} tone="purple"/><StatCard label="Projects" value={data.project_count} caption="Academic projects" icon={BriefcaseBusiness} tone="orange"/><StatCard label="Indicative score" value={moneyOrScore(data.score?.total_score)} caption="Verified contributions only" icon={ChartNoAxesCombined} tone="green"/></>:<><StatCard label="Faculty members" value={data.faculty_count} caption="In your access scope" icon={GraduationCap}/><StatCard label="Submissions" value={data.submission_count} caption="Total appraisal records" icon={ClipboardList} tone="purple"/><StatCard label="Pending review" value={data.pending_count} caption="Awaiting a final decision" icon={ActivityIcon} tone="orange"/><StatCard label="Unread notifications" value={unreadCount} caption="Action items" icon={Bell} tone="green"/></>}</div><div className="content-grid"><section className="panel"><div className="panel-heading"><div><h3>{faculty?'Appraisal snapshot':'Review workflow'}</h3><p>{faculty?'A quick look at your current appraisal status.':'Submission status across your department or university.'}</p></div><ClipboardList size={20}/></div>{faculty?<><div className="status-row"><span>Latest submission</span><StatusBadge status={data.latest_submission?.status}/></div><div className="status-row"><span>Appraisal score</span><b>{moneyOrScore(data.score?.total_score)} points</b></div><div className="status-row"><span>Activities awaiting verification</span><b>{Math.max(0, data.activity_count-data.verified_activities)}</b></div><Link className="text-link" to="/appraisal">Open my appraisal <ChevronRight size={15}/></Link></>:<><div className="status-row"><span>All submissions</span><b>{data.submission_count}</b></div><div className="status-row"><span>Pending / in progress</span><b>{data.pending_count}</b></div><div className="status-row"><span>Approved</span><b>{data.approved_count}</b></div><Link className="text-link" to="/reviews">Open appraisal reviews <ChevronRight size={15}/></Link></>}</section><section className="panel info-panel"><div className="info-icon"><ShieldCheck size={22}/></div><h3>{faculty?'Keep your evidence up to date':'Evidence-led evaluation'}</h3><p>{faculty?'Attach a certificate, DOI or supporting document to each activity. Reviewers can only include verified activities in your appraisal score.':'Verify the evidence attached to faculty activity records before finalizing an appraisal decision.'}</p><Link to={faculty?'/activities':'/reviews'} className="secondary-btn">{faculty?'Manage activities':'Review submissions'} <ChevronRight size={16}/></Link></section></div><section className="panel dashboard-notifications"><div className="panel-heading"><div><h3>Recent notifications {unreadCount>0&&<span className="status-badge info" style={{marginLeft:'8px'}}>{unreadCount} unread</span>}</h3><p>Latest appraisal updates, verification decisions and review alerts for your account.</p></div><div className="inline-actions">{unreadCount>0&&<button type="button" className="secondary-btn" onClick={handleMarkAll} disabled={Boolean(notifBusy)}>{notifBusy==='all'?'Updating…':'Mark all read'}</button>}<Link to="/notifications" className="secondary-btn">Notification center <ChevronRight size={15}/></Link></div></div>{notifError&&<div className="alert error" role="alert">{notifError}</div>}{notifications.length===0?<p className="muted">No notifications yet. Workflow updates will appear here automatically.</p>:<div className="notifications-list">{notifications.slice(0,3).map(n=><NotificationCard key={n.id} item={n} busy={notifBusy} onMarkRead={handleMarkRead} compact/>)}</div>}</section></>}</>
+ return <><div className="welcome-banner"><div><span className="eyebrow light-text">YOUR ACADEMIC WORKSPACE</span><h2>Good to see you, {user.first_name || user.username}.</h2><p>{faculty?'Keep your academic contributions current and your appraisal ready.':'Review faculty contributions and keep the appraisal process moving.'}</p></div><div className="banner-art"><GraduationCap size={62}/></div></div>{error&&<div className="alert error">{error}</div>}{!data?<div className="loading-card">Loading dashboard…</div>:<><div className="stats-grid">{faculty?<><StatCard label="Activities recorded" value={data.activity_count} caption={`${data.verified_activities} verified`} icon={ActivityIcon}/><StatCard label="Publications" value={data.publication_count} caption="Research records" icon={BookOpen} tone="purple"/><StatCard label="Projects" value={data.project_count} caption="Academic projects" icon={BriefcaseBusiness} tone="orange"/><StatCard label="Indicative score" value={moneyOrScore(data.score?.total_score)} caption="Verified contributions only" icon={ChartNoAxesCombined} tone="green"/></>:<><StatCard label="Faculty members" value={data.faculty_count} caption="In your access scope" icon={GraduationCap}/><StatCard label="Submissions" value={data.submission_count} caption="Total appraisal records" icon={ClipboardList} tone="purple"/><StatCard label="Pending review" value={data.pending_count} caption="Awaiting a final decision" icon={ActivityIcon} tone="orange"/><StatCard label="Unread notifications" value={unreadCount} caption="Action items" icon={Bell} tone="green"/></>}</div><div className="content-grid"><section className="panel"><div className="panel-heading"><div><h3>{faculty?'Appraisal snapshot':'Review workflow'}</h3><p>{faculty?'A quick look at your current appraisal status.':'Submission status across your department or university.'}</p></div><ClipboardList size={20}/></div>{faculty?<><div className="status-row"><span>Latest submission</span><StatusBadge status={data.latest_submission?.status}/></div><div className="status-row"><span>Appraisal score</span><b>{moneyOrScore(data.score?.total_score)} points</b></div><div className="status-row"><span>Activities awaiting verification</span><b>{Math.max(0, data.activity_count-data.verified_activities)}</b></div>{data.latest_submission?.reviews?.length>0&&<div className="dashboard-feedback-box"><div className="dashboard-feedback-meta"><b>Latest decision: {data.latest_submission.reviews[0].reviewer_name||'Reviewer'}</b><span>{fmtDateTime(data.latest_submission.reviews[0].created_at)}</span></div><p>{data.latest_submission.reviews[0].comments||'No written comment recorded.'}</p></div>}<Link className="text-link" to="/appraisal">Open my appraisal & review history <ChevronRight size={15}/></Link></>:<><div className="status-row"><span>All submissions</span><b>{data.submission_count}</b></div><div className="status-row"><span>Pending / in progress</span><b>{data.pending_count}</b></div><div className="status-row"><span>Approved</span><b>{data.approved_count}</b></div><Link className="text-link" to="/reviews">Open appraisal reviews <ChevronRight size={15}/></Link></>}</section><section className="panel info-panel"><div className="info-icon"><ShieldCheck size={22}/></div><h3>{faculty?'Keep your evidence up to date':'Evidence-led evaluation'}</h3><p>{faculty?'Attach a certificate, DOI or supporting document to each activity. Reviewers can only include verified activities in your appraisal score.':'Verify the evidence attached to faculty activity records before finalizing an appraisal decision.'}</p><Link to={faculty?'/activities':'/reviews'} className="secondary-btn">{faculty?'Manage activities':'Review submissions'} <ChevronRight size={16}/></Link></section></div><section className="panel dashboard-notifications"><div className="panel-heading"><div><h3>Recent notifications {unreadCount>0&&<span className="status-badge info" style={{marginLeft:'8px'}}>{unreadCount} unread</span>}</h3><p>Latest appraisal updates, verification decisions and review alerts for your account.</p></div><div className="inline-actions">{unreadCount>0&&<button type="button" className="secondary-btn" onClick={handleMarkAll} disabled={Boolean(notifBusy)}>{notifBusy==='all'?'Updating…':'Mark all read'}</button>}<Link to="/notifications" className="secondary-btn">Notification center <ChevronRight size={15}/></Link></div></div>{notifError&&<div className="alert error" role="alert">{notifError}</div>}{notifications.length===0?<p className="muted">No notifications yet. Workflow updates will appear here automatically.</p>:<div className="notifications-list">{notifications.slice(0,3).map(n=><NotificationCard key={n.id} item={n} busy={notifBusy} onMarkRead={handleMarkRead} compact/>)}</div>}</section></>}</>
 }
 
 function NotificationsPage({syncVersion=0,unreadTotal=0,onSyncParent}){
@@ -1059,21 +1059,163 @@ function Research({user}){
  return <><PageIntro title="Publication finder" description="Discover scholarly records through Crossref and link a public ORCID researcher profile."/>{isLocked&&<div className="alert info" role="status"><Lock size={16}/><span>Your appraisal has been submitted and is currently locked. Activities cannot be modified unless your HOD requests a revision.</span></div>}{user?.google_scholar_url&&<div className="notice-card"><BookOpen size={19}/><div><b>Google Scholar manual reference</b><p>Use your saved public profile to reconcile works manually; FacultyAdvance does not read it.</p><a href={user.google_scholar_url} target="_blank" rel="noreferrer">Open your Google Scholar profile</a></div></div>}<div className="panel search-panel"><form className="search-form" onSubmit={search}><div className="search-input"><Search size={18}/><input value={query} onChange={e=>setQuery(e.target.value)} placeholder="Search by paper title, author or keyword…" required/></div><button className="primary-btn" disabled={busy}>{busy?'Searching…':'Search Crossref'}</button></form><p className="hint">Crossref results are suggestions, not proof of authorship. Confirm each record and attach institutional evidence.</p></div>{error&&<div className="alert error">{error}</div>}{message&&<div className="alert success">{message}</div>}{results.length>0&&<div className="research-results">{results.map((r,i)=><div className="panel research-card" key={r.doi||i}><div className="research-type">CROSSREF RESULT</div><h3>{r.title||'Untitled record'}</h3><p>{r.authors||'Author information not listed'}</p><div className="research-meta"><span>{r.venue||'Venue not listed'}</span><span>DOI: {r.doi||'Not available'}</span></div><button className="secondary-btn" disabled={!r.doi||importing===r.doi||isLocked} title={isLocked?'Appraisal is locked. Activities cannot be imported.':''} onClick={()=>importDoi(r.doi)}>{isLocked?<><Lock size={14}/> Locked</>:(importing===r.doi?'Importing…':'Import to my activities')} <ChevronRight size={15}/></button></div>)}</div>}<div className="panel search-panel"><h3>Link your ORCID profile</h3><p className="hint">Search the public ORCID registry, then confirm the matching researcher. This links the identifier to your account; it does not import works or prove authorship.</p><form className="search-form" onSubmit={searchOrcid}><div className="search-input"><Search size={18}/><input value={orcidQuery} onChange={e=>setOrcidQuery(e.target.value)} placeholder="Search ORCID by name or identifier" required/></div><button className="primary-btn" disabled={orcidBusy}>{orcidBusy?'Searching…':'Search ORCID'}</button></form>{orcidError&&<div className="alert error" role="alert">{orcidError}</div>}{orcidProfile&&<div className="status-row"><b>{orcidProfile.display_name}</b><span>{orcidProfile.orcid_id}</span></div>}{orcidResults.map(item=><div className="status-row" key={item.orcid_id}><span>{item.display_name} · {item.orcid_id}</span><button className="secondary-btn" disabled={orcidBusy} onClick={()=>linkOrcid(item.orcid_id)}>Link profile</button></div>)}</div><div className="notice-card"><BookOpen size={19}/><div><b>Google Scholar records</b><p>This app does not scrape Google Scholar. Save your public profile URL in your profile settings, then use it as a manual reference while adding works through Crossref or the activity form. Attach evidence for each claim.</p></div></div></>
 }
 
+function buildAppraisalTimeline(submission){
+ if(!submission)return []
+ const snapshots=Array.isArray(submission.snapshots)?[...submission.snapshots].sort((a,b)=>(a.version_number||0)-(b.version_number||0)):[]
+ const reviews=Array.isArray(submission.reviews)?[...submission.reviews]:[]
+ const latestReviewId=reviews[0]?.id??null
+ const chronologicalReviews=[...reviews].sort((a,b)=>{
+  const ta=new Date(a.created_at||0).getTime()||0
+  const tb=new Date(b.created_at||0).getTime()||0
+  if(ta!==tb)return ta-tb
+  return (a.id||0)-(b.id||0)
+ })
+
+ const entries=[]
+ if(snapshots.length>0){
+  snapshots.forEach((snap,idx)=>{
+   const ts=snap.created_at||submission.submitted_at
+   entries.push({
+    key:`snapshot-${snap.id||snap.version_number||idx}`,
+    kind:'submission',
+    status:'SUBMITTED',
+    title:snap.version_number>1?`Revised appraisal resubmitted (v${snap.version_number})`:'Initial appraisal submitted',
+    actor:'Faculty submission',
+    timestamp:ts,
+    comments:snap.faculty_statement||'',
+    score:snap.total_score,
+    isLatestDecision:false,
+    isPastRevision:false,
+    sortTime:new Date(ts||0).getTime()||0,
+    seq:idx,
+   })
+  })
+ }else if(submission.submitted_at){
+  entries.push({
+   key:`submission-${submission.id}`,
+   kind:'submission',
+   status:'SUBMITTED',
+   title:'Initial appraisal submitted',
+   actor:'Faculty submission',
+   timestamp:submission.submitted_at,
+   comments:submission.faculty_statement||'',
+   score:submission.total_score,
+   isLatestDecision:false,
+   isPastRevision:false,
+   sortTime:new Date(submission.submitted_at).getTime()||0,
+   seq:0,
+  })
+ }
+
+ let revisionCounter=0
+ chronologicalReviews.forEach((rev,idx)=>{
+  const isRevisionEntry=rev.decision==='REVISION'
+  if(isRevisionEntry)revisionCounter+=1
+  const isLatest=rev.id===latestReviewId
+  const decisionTitle=isRevisionEntry
+   ?`Revision requested (#${revisionCounter})`
+   :`Reviewer decision: ${rev.decision_label||rev.decision.replace('_',' ').toLowerCase()}`
+  entries.push({
+   key:`review-${rev.id||idx}`,
+   kind:'review',
+   status:rev.decision,
+   title:decisionTitle,
+   actor:rev.reviewer_role?`${rev.reviewer_name||'Reviewer'} · ${rev.reviewer_role}`:(rev.reviewer_name||'Reviewer'),
+   timestamp:rev.created_at,
+   comments:rev.comments||'',
+   isLatestDecision:isLatest,
+   isPastRevision:isRevisionEntry&&(!isLatest||submission.status!=='REVISION'),
+   sortTime:new Date(rev.created_at||0).getTime()||0,
+   seq:100+idx,
+  })
+ })
+
+ return entries.sort((a,b)=>a.sortTime!==b.sortTime?a.sortTime-b.sortTime:a.seq-b.seq)
+}
+
+function AppraisalDecisionHistory({submission}){
+ if(!submission)return null
+ const reviews=Array.isArray(submission.reviews)?submission.reviews:[]
+ const latestReview=reviews[0]||null
+ const revisionCount=reviews.filter(r=>r.decision==='REVISION').length
+ const timeline=buildAppraisalTimeline(submission)
+
+ return <section className="panel decision-history-panel" aria-label={`Review history for ${submission.period_name}`}>
+  <div className="panel-heading">
+   <div>
+    <h3>Reviewer feedback & decision history — {submission.period_name}</h3>
+    <p>Complete chronological record of submissions, revision requests, reviewer comments and status transitions.</p>
+   </div>
+   <div className="inline-actions">
+    <span className="hint">Current status:</span>
+    <StatusBadge status={submission.status}/>
+   </div>
+  </div>
+
+  {latestReview?<div className={`latest-decision-card tone-${latestReview.decision.toLowerCase()}`} role="region" aria-label="Latest reviewer decision">
+   <div className="latest-decision-top">
+    <div>
+     <span className="eyebrow">LATEST REVIEWER DECISION</span>
+     <div className="latest-decision-heading">
+      <StatusBadge status={latestReview.decision}/>
+      <b>{latestReview.reviewer_name||'Reviewer'}</b>
+      {latestReview.reviewer_role&&<span className="hint">({latestReview.reviewer_role})</span>}
+     </div>
+    </div>
+    <time className="decision-timestamp" dateTime={latestReview.created_at||''}>{fmtDateTime(latestReview.created_at)}</time>
+   </div>
+   <p className="latest-decision-comment">{latestReview.comments||'No reviewer comments were provided with this decision.'}</p>
+   {revisionCount>0&&<small className="hint">{reviews.length} total review decision(s) · {revisionCount} revision request(s) recorded</small>}
+  </div>:<div className="latest-decision-empty">
+   <b>No reviewer decision recorded yet</b>
+   <p>Your appraisal was submitted on {fmtDateTime(submission.submitted_at)} and is awaiting reviewer evaluation.</p>
+  </div>}
+
+  <h4 className="timeline-heading">Chronological status & feedback history ({timeline.length})</h4>
+  <ol className="decision-timeline">
+   {timeline.map(entry=><li key={entry.key} className={`timeline-entry ${entry.kind} ${entry.isLatestDecision?'latest':''}`}>
+    <div className="timeline-marker"/>
+    <div className="timeline-body">
+     <div className="timeline-meta">
+      <StatusBadge status={entry.status}/>
+      <b>{entry.title}</b>
+      {entry.isLatestDecision&&<span className="notif-state-pill unread">Latest decision</span>}
+      {entry.isPastRevision&&<span className="status-badge orange">Previous revision request</span>}
+      <time className="timeline-time" dateTime={entry.timestamp||''}>{fmtDateTime(entry.timestamp)}</time>
+     </div>
+     <div className="timeline-actor">{entry.actor}{entry.score!=null&&` · Verified score snapshot: ${moneyOrScore(entry.score)} pts`}</div>
+     {entry.comments
+      ?<p className="timeline-comment">{entry.kind==='submission'?`Statement: "${entry.comments}"`:entry.comments}</p>
+      :(entry.kind==='review'&&<p className="timeline-comment muted-comment">No written comment provided.</p>)}
+    </div>
+   </li>)}
+  </ol>
+ </section>
+}
+
 function Appraisal({user,onNotificationsChanged}){
  const location=useLocation()
  const highlightedSubmissionId=Number(new URLSearchParams(location.search).get('submission')||0)
- const [score,setScore]=useState(null);const [periods,setPeriods]=useState([]);const [subs,setSubs]=useState([]);const [statement,setStatement]=useState('');const [busy,setBusy]=useState(false);const [error,setError]=useState('');const [success,setSuccess]=useState('')
+ const [score,setScore]=useState(null);const [periods,setPeriods]=useState([]);const [subs,setSubs]=useState([]);const [statement,setStatement]=useState('');const [selectedHistoryId,setSelectedHistoryId]=useState(0);const [busy,setBusy]=useState(false);const [error,setError]=useState('');const [success,setSuccess]=useState('')
  const load=()=>Promise.all([api.get('score/').then(r=>setScore(r.data)),api.get('periods/').then(r=>setPeriods(r.data.results||r.data)),api.get('submissions/').then(r=>setSubs(r.data.results||r.data))]).catch(()=>setError('Could not load appraisal information.'))
  useEffect(()=>{load()},[])
+ useEffect(()=>{
+  if(highlightedSubmissionId&&subs.some(s=>s.id===highlightedSubmissionId)){
+   setSelectedHistoryId(highlightedSubmissionId)
+  }
+ },[highlightedSubmissionId,subs])
  const activePeriod=periods.find(p=>p.is_active)
  const activeSubmission=activePeriod?subs.find(s=>s.period===activePeriod.id||s.period_name===activePeriod.name):null
+ const focusedSubmission=subs.find(s=>s.id===selectedHistoryId)||activeSubmission||subs[0]||null
  const isRevision=activeSubmission?.status==='REVISION'
+ const latestActiveReview=activeSubmission?.reviews?.[0]||null
  const isLockedSubmission=activeSubmission&&['SUBMITTED','UNDER_REVIEW','APPROVED','REJECTED'].includes(activeSubmission.status)
 
  const submit=async()=>{
   setBusy(true);setError('');setSuccess('')
   try{
    await api.post('submissions/submit/',{faculty_statement:statement})
+   setStatement('')
    setSuccess(isRevision?'Your revised appraisal has been resubmitted for review.':'Your appraisal has been submitted for review.')
    await load()
    onNotificationsChanged?.()
@@ -1084,7 +1226,7 @@ function Appraisal({user,onNotificationsChanged}){
   }
  }
  const download=async id=>{try{const r=await api.get(`submissions/${id}/pdf/`,{responseType:'blob'});const url=URL.createObjectURL(r.data);const a=document.createElement('a');a.href=url;a.download=`faculty-appraisal-${id}.pdf`;a.click();if(typeof URL.revokeObjectURL==='function')URL.revokeObjectURL(url)}catch{setError('Could not download report.')}}
- return <><PageIntro title="My appraisal" description="Review your verified activity score, submit your annual appraisal and track review decisions."/>{error&&<div className="alert error">{error}</div>}{success&&<div className="alert success">{success}</div>}<div className="appraisal-summary"><div className="score-card"><span className="eyebrow light-text">CURRENT INDICATIVE SCORE</span><strong>{score?.policy?.configured?moneyOrScore(score.total_score):'—'}</strong><span>Points from verified activities</span><div className="score-foot">Final evaluation is subject to your institution's approved policy.</div></div><div className="panel score-breakdown"><div className="panel-heading"><div><h3>Score breakdown</h3><p>Only verified records are included.</p></div><ChartNoAxesCombined size={20}/></div>{score?.breakdown?.map(row=><div className="breakdown-row" key={row.category}><span>{row.label} <small>({row.verified_count} × {row.points_per_item})</small></span><b>{moneyOrScore(row.subtotal)}</b></div>)}</div></div>{score?.note&&<div className={`alert ${score.policy?.configured?'success':'error'} score-note`} role="status">{score.note}</div>}{isRevision&&<div className="alert warn" role="alert"><AlertCircle size={17}/><div><b>Revision Requested by Reviewer</b><p style={{margin:'4px 0 0'}}>Your reviewer requested changes. You may update activities for this appraisal period and submit your revisions below.</p>{activeSubmission?.reviews?.length>0&&activeSubmission.reviews[0].comments&&<p style={{margin:'6px 0 0',fontWeight:500,color:'#7a4805'}}><b>Reviewer note:</b> "{activeSubmission.reviews[0].comments}"</p>}</div></div>}{isLockedSubmission&&<div className="alert info" role="status"><Lock size={16}/><span>Your appraisal is currently <b>{activeSubmission.status.replace('_',' ').toLowerCase()}</b> and locked. Activities cannot be modified unless your reviewer requests a revision.</span></div>}{user.role==='FACULTY'&&(!activeSubmission||isRevision)&&<div className="panel submit-panel"><div><h3>{isRevision?'Resubmit revised appraisal':'Submit appraisal'}</h3><p>{isRevision?'Ensure your revised activities and supporting documents are accurate before resubmitting. Resubmitting will re-lock activities.':'Check that activities and supporting evidence are complete before submitting.'}</p><div className="period-info">Active appraisal period: <b>{activePeriod?.name||'No active period configured'}</b></div></div><label>Faculty statement / summary<textarea rows="3" value={statement} onChange={e=>setStatement(e.target.value)} placeholder="Summarize your key contributions or revisions made…"/></label><button className="primary-btn" onClick={submit} disabled={busy||!periods.some(p=>p.is_active)||!score?.policy?.configured}>{busy?'Submitting…':(isRevision?'Resubmit appraisal for review':'Submit for review')} <ChevronRight size={16}/></button></div>}<div className="panel table-panel"><div className="table-toolbar"><div><h3>Submission history</h3><p>Track your submitted appraisal reports.</p></div></div>{subs.length===0?<EmptyState title="No submissions yet" description="Your submitted appraisal forms will appear here."/>:<div className="table-wrap"><table><thead><tr><th>Appraisal period</th><th>Submitted</th><th>Score</th><th>Status</th><th>Review Feedback</th><th>Report</th></tr></thead><tbody>{subs.map(s=><tr key={s.id} className={highlightedSubmissionId===s.id?'highlighted-row':''}><td><b>{s.period_name}</b></td><td>{fmtDate(s.submitted_at)}</td><td>{moneyOrScore(s.total_score)}</td><td><StatusBadge status={s.status}/></td><td>{s.reviews?.length?<div><small><b>{s.reviews[0].reviewer_name||'Reviewer'}</b> ({s.reviews[0].decision}):</small><small>{s.reviews[0].comments||'No comment'}</small></div>:'—'}</td><td><button className="download-btn" onClick={()=>download(s.id)}><ArrowDownToLine size={15}/> PDF</button></td></tr>)}</tbody></table></div>}</div></>
+ return <><PageIntro title="My appraisal" description="Review your verified activity score, submit your annual appraisal and track review decisions."/>{error&&<div className="alert error">{error}</div>}{success&&<div className="alert success">{success}</div>}<div className="appraisal-summary"><div className="score-card"><span className="eyebrow light-text">CURRENT INDICATIVE SCORE</span><strong>{score?.policy?.configured?moneyOrScore(score.total_score):'—'}</strong><span>Points from verified activities</span><div className="score-foot">Final evaluation is subject to your institution's approved policy.</div></div><div className="panel score-breakdown"><div className="panel-heading"><div><h3>Score breakdown</h3><p>Only verified records are included.</p></div><ChartNoAxesCombined size={20}/></div>{score?.breakdown?.map(row=><div className="breakdown-row" key={row.category}><span>{row.label} <small>({row.verified_count} × {row.points_per_item})</small></span><b>{moneyOrScore(row.subtotal)}</b></div>)}</div></div>{score?.note&&<div className={`alert ${score.policy?.configured?'success':'error'} score-note`} role="status">{score.note}</div>}{isRevision&&<div className="alert warn revision-instructions-box" role="alert"><AlertCircle size={18}/><div><b>Revision requested — action required</b>{latestActiveReview&&<p className="revision-feedback-quote"><b>{latestActiveReview.reviewer_name||'Reviewer'}</b> ({fmtDateTime(latestActiveReview.created_at)}): "{latestActiveReview.comments}"</p>}<ol className="revision-steps"><li>Open <Link to="/activities"><b>My activities</b></Link> to add, edit, or upload supporting evidence for activities in <b>{activePeriod?.name||'this appraisal period'}</b>.</li><li>Summarize your updates below and click <b>Resubmit appraisal for review</b> to re-lock and send your revised submission to your reviewer.</li></ol><Link to="/activities" className="secondary-btn" style={{marginTop:'8px'}}>Update my activities <ChevronRight size={14}/></Link></div></div>}{isLockedSubmission&&<div className="alert info" role="status"><Lock size={16}/><span>Your appraisal is currently <b>{activeSubmission.status.replace('_',' ').toLowerCase()}</b> and locked. Activities cannot be modified unless your reviewer requests a revision.</span></div>}{user.role==='FACULTY'&&(!activeSubmission||isRevision)&&<div className="panel submit-panel"><div><h3>{isRevision?'Resubmit revised appraisal':'Submit appraisal'}</h3><p>{isRevision?'Ensure your revised activities and supporting documents are accurate before resubmitting. Resubmitting will re-lock activities.':'Check that activities and supporting evidence are complete before submitting.'}</p><div className="period-info">Active appraisal period: <b>{activePeriod?.name||'No active period configured'}</b></div></div><label>Faculty statement / summary<textarea rows="3" value={statement} onChange={e=>setStatement(e.target.value)} placeholder="Summarize your key contributions or revisions made…"/></label><button className="primary-btn" onClick={submit} disabled={busy||!periods.some(p=>p.is_active)||!score?.policy?.configured}>{busy?'Submitting…':(isRevision?'Resubmit appraisal for review':'Submit for review')} <ChevronRight size={16}/></button></div>}{focusedSubmission&&<AppraisalDecisionHistory submission={focusedSubmission}/>}<div className="panel table-panel"><div className="table-toolbar"><div><h3>Submission history</h3><p>Track your submitted appraisal reports and open decision history for any period.</p></div></div>{subs.length===0?<EmptyState title="No submissions yet" description="Your submitted appraisal forms will appear here."/>:<div className="table-wrap"><table><thead><tr><th>Appraisal period</th><th>Submitted</th><th>Score</th><th>Status</th><th>Latest Decision & Feedback</th><th>Actions</th></tr></thead><tbody>{subs.map(s=>{const latest=s.reviews?.[0];const revReqCount=(s.reviews||[]).filter(r=>r.decision==='REVISION').length;const isFocused=focusedSubmission?.id===s.id;return <tr key={s.id} className={highlightedSubmissionId===s.id||isFocused?'highlighted-row':''}><td><b>{s.period_name}</b></td><td>{fmtDateTime(s.submitted_at)}</td><td>{moneyOrScore(s.total_score)}</td><td><StatusBadge status={s.status}/></td><td>{latest?<div className="table-feedback-cell"><small><b>{latest.reviewer_name||'Reviewer'}</b> · {fmtDateTime(latest.created_at)}</small><small className="table-feedback-comment">{latest.comments||'No comment'}</small>{(s.reviews.length>1||revReqCount>0)&&<small className="hint">{s.reviews.length} decision(s){revReqCount>0?` · ${revReqCount} revision request(s)`:''}</small>}</div>:<span className="hint">Awaiting review</span>}</td><td><div className="inline-actions">{subs.length>1&&<button type="button" className="tiny-btn" onClick={()=>setSelectedHistoryId(s.id)}>{isFocused?'Viewing':'History'}</button>}<button type="button" className="download-btn" onClick={()=>download(s.id)}><ArrowDownToLine size={15}/> PDF</button></div></td></tr>})}</tbody></table></div>}</div></>
 }
 
 function Reviews({user,onNotificationsChanged}){

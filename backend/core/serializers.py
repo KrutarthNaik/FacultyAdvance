@@ -292,11 +292,27 @@ class AppraisalPolicySerializer(serializers.ModelSerializer):
             ) from error
 
 class ReviewSerializer(serializers.ModelSerializer):
-    reviewer_name = serializers.CharField(source="reviewer.get_full_name", read_only=True)
+    reviewer_name = serializers.SerializerMethodField()
+    reviewer_role = serializers.CharField(source="reviewer.get_role_display", read_only=True)
+    decision_label = serializers.CharField(source="get_decision_display", read_only=True)
+
     class Meta:
         model = Review
-        fields = ["id", "reviewer_name", "decision", "comments", "created_at"]
-        read_only_fields = ["id", "reviewer_name", "created_at"]
+        fields = [
+            "id",
+            "reviewer_name",
+            "reviewer_role",
+            "decision",
+            "decision_label",
+            "comments",
+            "created_at",
+        ]
+        read_only_fields = fields
+
+    def get_reviewer_name(self, obj):
+        if not obj.reviewer_id or not obj.reviewer:
+            return "Reviewer"
+        return obj.reviewer.get_full_name() or obj.reviewer.username
 
 class SubmissionSnapshotSerializer(serializers.ModelSerializer):
     class Meta:

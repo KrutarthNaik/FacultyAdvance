@@ -554,4 +554,152 @@ describe('sign-in experience', () => {
     expect(await screen.findByRole('button', { name: 'Notification center' })).toBeVisible()
     expect(screen.queryByRole('button', { name: 'Mark as read' })).not.toBeInTheDocument()
   })
+
+  it('displays prominent latest decision, previous revision requests, timestamps, and chronological timeline', async () => {
+    localStorage.setItem('access_token', 'faculty-token')
+    window.history.replaceState({}, '', '/appraisal')
+
+    api.get.mockImplementation((url) => {
+      if (url === 'auth/me/') {
+        return Promise.resolve({ data: { id: 3, username: 'faculty', role: 'FACULTY', first_name: 'Aarav' } })
+      }
+      if (url === 'score/') {
+        return Promise.resolve({
+          data: {
+            total_score: '25.00',
+            policy: { configured: true, name: 'AY 2026-27', version: 1 },
+            breakdown: [{ category: 'PUBLICATION', label: 'Research publication', verified_count: 2, points_per_item: '10', subtotal: '20' }],
+            note: 'Only verified activities are included.',
+          },
+        })
+      }
+      if (url === 'periods/') {
+        return Promise.resolve({
+          data: { results: [{ id: 2, name: 'AY 2026-27', start_date: '2026-04-01', end_date: '2027-03-31', is_active: true }] },
+        })
+      }
+      if (url === 'submissions/') {
+        return Promise.resolve({
+          data: {
+            results: [
+              {
+                id: 14,
+                period: 2,
+                period_name: 'AY 2026-27',
+                status: 'APPROVED',
+                total_score: '25.00',
+                faculty_statement: 'Added missing workshop certificate.',
+                submitted_at: '2026-12-01T10:00:00Z',
+                snapshots: [
+                  { id: 1, version_number: 1, total_score: '20.00', faculty_statement: 'Initial annual summary.', created_at: '2026-12-01T10:00:00Z' },
+                  { id: 2, version_number: 2, total_score: '25.00', faculty_statement: 'Added missing workshop certificate.', created_at: '2026-12-02T14:00:00Z' },
+                ],
+                reviews: [
+                  {
+                    id: 92,
+                    reviewer_name: 'Dr. Meera Nair',
+                    reviewer_role: 'HOD / Reviewer',
+                    decision: 'APPROVED',
+                    decision_label: 'Approved',
+                    comments: 'All supporting documents verified. Approved.',
+                    created_at: '2026-12-03T11:30:00Z',
+                  },
+                  {
+                    id: 91,
+                    reviewer_name: 'Dr. Meera Nair',
+                    reviewer_role: 'HOD / Reviewer',
+                    decision: 'REVISION',
+                    decision_label: 'Revision requested',
+                    comments: 'Please attach the signed FDP participation certificate.',
+                    created_at: '2026-12-01T16:15:00Z',
+                  },
+                ],
+              },
+            ],
+          },
+        })
+      }
+      if (url === 'notifications/') {
+        return Promise.resolve({ data: { count: 0, unread_count: 0, results: [] } })
+      }
+      return Promise.reject(new Error(`Unexpected GET ${url}`))
+    })
+
+    render(<BrowserRouter><App /></BrowserRouter>)
+
+    const latestRegion = await screen.findByRole('region', { name: 'Latest reviewer decision' })
+    expect(latestRegion).toBeVisible()
+    expect(latestRegion).toHaveTextContent('Dr. Meera Nair')
+    expect(latestRegion).toHaveTextContent('All supporting documents verified. Approved.')
+
+    const historySection = screen.getByRole('region', { name: 'Review history for AY 2026-27' })
+    expect(historySection).toHaveTextContent('Initial appraisal submitted')
+    expect(historySection).toHaveTextContent('Revision requested (#1)')
+    expect(historySection).toHaveTextContent('Previous revision request')
+    expect(historySection).toHaveTextContent('Please attach the signed FDP participation certificate.')
+    expect(historySection).toHaveTextContent('Revised appraisal resubmitted (v2)')
+    expect(historySection).toHaveTextContent('Latest decision')
+  })
+
+  it('shows actionable revision instructions and reviewer comment when appraisal is revision-requested', async () => {
+    localStorage.setItem('access_token', 'faculty-token')
+    window.history.replaceState({}, '', '/appraisal')
+
+    api.get.mockImplementation((url) => {
+      if (url === 'auth/me/') {
+        return Promise.resolve({ data: { id: 3, username: 'faculty', role: 'FACULTY', first_name: 'Aarav' } })
+      }
+      if (url === 'score/') {
+        return Promise.resolve({
+          data: { total_score: '10.00', policy: { configured: true }, breakdown: [] },
+        })
+      }
+      if (url === 'periods/') {
+        return Promise.resolve({
+          data: { results: [{ id: 2, name: 'AY 2026-27', start_date: '2026-04-01', end_date: '2027-03-31', is_active: true }] },
+        })
+      }
+      if (url === 'submissions/') {
+        return Promise.resolve({
+          data: {
+            results: [
+              {
+                id: 19,
+                period: 2,
+                period_name: 'AY 2026-27',
+                status: 'REVISION',
+                total_score: '10.00',
+                submitted_at: '2026-12-01T10:00:00Z',
+                snapshots: [{ id: 1, version_number: 1, total_score: '10.00', faculty_statement: 'Initial', created_at: '2026-12-01T10:00:00Z' }],
+                reviews: [
+                  {
+                    id: 105,
+                    reviewer_name: 'Prof. Kulkarni',
+                    reviewer_role: 'HOD / Reviewer',
+                    decision: 'REVISION',
+                    decision_label: 'Revision requested',
+                    comments: 'Upload DOI proof for the 2026 journal paper.',
+                    created_at: '2026-12-03T09:45:00Z',
+                  },
+                ],
+              },
+            ],
+          },
+        })
+      }
+      if (url === 'notifications/') {
+        return Promise.resolve({ data: { count: 0, unread_count: 0, results: [] } })
+      }
+      return Promise.reject(new Error(`Unexpected GET ${url}`))
+    })
+
+    render(<BrowserRouter><App /></BrowserRouter>)
+
+    const alertBox = await screen.findByRole('alert')
+    expect(alertBox).toHaveTextContent('Revision requested — action required')
+    expect(alertBox).toHaveTextContent('Prof. Kulkarni')
+    expect(alertBox).toHaveTextContent('Upload DOI proof for the 2026 journal paper.')
+    expect(screen.getByRole('link', { name: /Update my activities/i })).toHaveAttribute('href', '/activities')
+    expect(screen.getByRole('button', { name: /Resubmit appraisal for review/i })).toBeEnabled()
+  })
 })
