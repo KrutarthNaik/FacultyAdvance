@@ -54,12 +54,31 @@ WSGI_APPLICATION = "config.wsgi.application"
 
 DATABASE_URL = config("DATABASE_URL", default="").strip()
 DATABASE_CONN_MAX_AGE = config("DATABASE_CONN_MAX_AGE", default=0, cast=int)
+_RAW_CONN_HEALTH_CHECKS = config("DATABASE_CONN_HEALTH_CHECKS", default="").strip().lower()
+DATABASE_CONN_HEALTH_CHECKS = (
+    None
+    if _RAW_CONN_HEALTH_CHECKS == ""
+    else _RAW_CONN_HEALTH_CHECKS in {"1", "true", "yes", "on"}
+)
 DATABASES = {
     "default": build_database_config(
         DATABASE_URL,
         BASE_DIR / "db.sqlite3",
         debug=DEBUG,
         conn_max_age=DATABASE_CONN_MAX_AGE,
+        conn_health_checks=DATABASE_CONN_HEALTH_CHECKS,
+        db_engine=config("DB_ENGINE", default=""),
+        db_name=config("DB_NAME", default=""),
+        db_user=config("DB_USER", default=""),
+        db_password=config("DB_PASSWORD", default=""),
+        db_host=config("DB_HOST", default=""),
+        db_port=config("DB_PORT", default=""),
+        db_sslmode=config("DB_SSLMODE", default=""),
+        db_sslrootcert=config("DB_SSLROOTCERT", default=""),
+        db_sslcert=config("DB_SSLCERT", default=""),
+        db_sslkey=config("DB_SSLKEY", default=""),
+        db_connect_timeout=config("DB_CONNECT_TIMEOUT", default=""),
+        db_application_name=config("DB_APPLICATION_NAME", default=""),
     )
 }
 REDIS_URL = config("REDIS_URL", default="").strip()

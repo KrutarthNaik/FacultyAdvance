@@ -100,6 +100,19 @@ class UserSerializer(serializers.ModelSerializer):
             )
         return cleaned
 
+    def validate_employee_code(self, value):
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        qs = User.objects.filter(employee_code__iexact=cleaned)
+        if self.instance is not None:
+            qs = qs.exclude(pk=self.instance.pk)
+        if qs.exists():
+            raise serializers.ValidationError("An account with this employee code already exists.")
+        return cleaned
+
     def validate_orcid_id(self, value):
         if value is None:
             return None
@@ -263,9 +276,70 @@ class PeriodSerializer(serializers.ModelSerializer):
 
 class CriterionSerializer(serializers.ModelSerializer):
     category_label = serializers.CharField(source="get_category_display", read_only=True)
+    max_points = serializers.DecimalField(
+        max_digits=7, decimal_places=2, required=False, allow_null=True
+    )
+
     class Meta:
         model = AppraisalCriterion
-        fields = ["id", "category", "category_label", "points_per_item", "description", "is_enabled"]
+        fields = [
+            "id",
+            "category",
+            "category_label",
+            "points_per_item",
+            "max_points",
+            "description",
+            "is_enabled",
+        ]
+        read_only_fields = ["id", "category_label"]
+
+    def validate(self, attrs):
+        points = attrs.get(
+            "points_per_item",
+            getattr(self.instance, "points_per_item", None),
+        )
+        max_points = (
+            attrs["max_points"]
+            if "max_points" in attrs
+            else getattr(self.instance, "max_points", None)
+        )
+        is_enabled = attrs.get(
+            "is_enabled",
+            getattr(self.instance, "is_enabled", True),
+        )
+        errors = {}
+        if points is not None and points < 0:
+            errors["points_per_item"] = "Points per item must be zero or greater."
+        if max_points is not None and max_points < 0:
+            errors["max_points"] = "Maximum category score must be zero or greater, or null for no limit."
+        if (
+            not errors
+            and is_enabled
+            and max_points is not None
+            and points is not None
+            and points > 0
+            and max_points < points
+        ):
+            errors["max_points"] = "Maximum category score cannot be less than points per item for an enabled category."
+        if errors:
+            raise serializers.ValidationError(errors)
+        return attrs
+
+    def create(self, validated_data):
+        try:
+            return super().create(validated_data)
+        except DjangoValidationError as error:
+            raise serializers.ValidationError(
+                error.message_dict if hasattr(error, "message_dict") else error.messages
+            ) from error
+
+    def update(self, instance, validated_data):
+        try:
+            return super().update(instance, validated_data)
+        except DjangoValidationError as error:
+            raise serializers.ValidationError(
+                error.message_dict if hasattr(error, "message_dict") else error.messages
+            ) from error
 
 class AppraisalPolicySerializer(serializers.ModelSerializer):
     rules = serializers.JSONField(required=False)

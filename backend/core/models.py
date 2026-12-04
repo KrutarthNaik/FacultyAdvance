@@ -30,6 +30,10 @@ class User(AbstractUser):
     email_verified = models.BooleanField(default=False)
 
     def save(self, *args, **kwargs):
+        if self.employee_code is not None:
+            self.employee_code = self.employee_code.strip() or None
+        if self.orcid_id is not None:
+            self.orcid_id = self.orcid_id.strip() or None
         if self.is_superuser and self.role == self.Role.FACULTY:
             self.role = self.Role.ADMIN
         super().save(*args, **kwargs)
@@ -346,14 +350,38 @@ class EvidenceDocument(models.Model):
 class AppraisalCriterion(models.Model):
     category = models.CharField(max_length=20, choices=Activity.Category.choices, unique=True)
     points_per_item = models.DecimalField(max_digits=7, decimal_places=2, default=0)
+    max_points = models.DecimalField(max_digits=7, decimal_places=2, null=True, blank=True)
     description = models.CharField(max_length=250, blank=True)
     is_enabled = models.BooleanField(default=True)
 
     class Meta:
         ordering = ["category"]
 
+    def clean(self):
+        errors = {}
+        if self.points_per_item is None or self.points_per_item < 0:
+            errors["points_per_item"] = "Points per item must be zero or greater."
+        if self.max_points is not None and self.max_points < 0:
+            errors["max_points"] = "Maximum category score must be zero or greater, or left blank for no limit."
+        if (
+            not errors
+            and self.is_enabled
+            and self.max_points is not None
+            and self.points_per_item is not None
+            and self.points_per_item > 0
+            and self.max_points < self.points_per_item
+        ):
+            errors["max_points"] = "Maximum category score cannot be less than points per item for an enabled category."
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        self.full_clean()
+        super().save(*args, **kwargs)
+
     def __str__(self):
-        return f"{self.get_category_display()} ({self.points_per_item} points)"
+        cap_suffix = f", max {self.max_points}" if self.max_points is not None else ""
+        return f"{self.get_category_display()} ({self.points_per_item} points{cap_suffix})"
 
 
 class AppraisalPolicy(models.Model):
@@ -387,6 +415,9 @@ class AppraisalPolicy(models.Model):
         ]
 
     def clean(self):
+        import math
+        from decimal import Decimal
+
         if self.version < 1:
             raise ValidationError({"version": "Policy version must be positive."})
         if not isinstance(self.rules, dict):
@@ -395,19 +426,39 @@ class AppraisalPolicy(models.Model):
         for category, rule in self.rules.items():
             if category not in known_categories or not isinstance(rule, dict):
                 raise ValidationError({"rules": f"Invalid appraisal rule for {category}."})
-            if set(rule) - {"points_per_item", "max_points"}:
+            if set(rule) - {"points_per_item", "max_points", "is_enabled"}:
                 raise ValidationError({"rules": f"{category} contains unsupported rule fields."})
+            enabled = rule.get("is_enabled", True)
+            if not isinstance(enabled, bool):
+                raise ValidationError({"rules": f"{category} is_enabled must be a boolean."})
             points = rule.get("points_per_item")
-            if isinstance(points, bool) or not isinstance(points, (int, float)) or points < 0:
+            if (
+                isinstance(points, bool)
+                or not isinstance(points, (int, float, Decimal))
+                or (isinstance(points, float) and not math.isfinite(points))
+                or points < 0
+            ):
                 raise ValidationError(
                     {"rules": f"{category} must have non-negative points_per_item."}
                 )
             cap = rule.get("max_points")
             if cap is not None and (
-                isinstance(cap, bool) or not isinstance(cap, (int, float)) or cap < 0
+                isinstance(cap, bool)
+                or not isinstance(cap, (int, float, Decimal))
+                or (isinstance(cap, float) and not math.isfinite(cap))
+                or cap < 0
             ):
                 raise ValidationError(
                     {"rules": f"{category} max_points must be non-negative or null."}
+                )
+            if (
+                enabled
+                and cap is not None
+                and Decimal(str(points)) > 0
+                and Decimal(str(cap)) < Decimal(str(points))
+            ):
+                raise ValidationError(
+                    {"rules": f"{category} max_points cannot be less than points_per_item."}
                 )
         if self.status == self.Status.APPROVED and (
             self.approved_by_id is None or self.approved_at is None

@@ -114,6 +114,65 @@ class DatabaseConfigurationTests(SimpleTestCase):
                 conn_max_age=-1,
             )
 
+    def test_postgresql_psycopg_scheme_and_health_checks_on_pooled_connections(self):
+        database_config = build_database_config(
+            database_url=(
+                "postgresql+psycopg://faculty-app@db.example.invalid:5432/faculty"
+                "?sslmode=verify-full&channel_binding=require&target_session_attrs=read-write"
+            ),
+            sqlite_path="local.sqlite3",
+            debug=False,
+            conn_max_age=60,
+        )
+        self.assertEqual(database_config["ENGINE"], "django.db.backends.postgresql")
+        self.assertEqual(database_config["CONN_MAX_AGE"], 60)
+        self.assertTrue(database_config["CONN_HEALTH_CHECKS"])
+        self.assertEqual(database_config["OPTIONS"]["channel_binding"], "require")
+        self.assertEqual(database_config["OPTIONS"]["target_session_attrs"], "read-write")
+
+    def test_discrete_postgresql_env_vars_and_production_tls_without_leaking_secrets(self):
+        secret_pw = "super-secret-pg-password-999"
+        with self.assertRaises(ImproperlyConfigured) as missing_tls:
+            build_database_config(
+                database_url="",
+                sqlite_path="local.sqlite3",
+                debug=False,
+                db_engine="postgresql",
+                db_name="facultyadvance",
+                db_user="faculty_app",
+                db_password=secret_pw,
+                db_host="pg.example.invalid",
+                db_port="5432",
+                db_sslmode="prefer",
+            )
+        self.assertNotIn(secret_pw, str(missing_tls.exception))
+
+        cfg = build_database_config(
+            database_url="",
+            sqlite_path="local.sqlite3",
+            debug=False,
+            conn_max_age=45,
+            db_engine="postgresql",
+            db_name="facultyadvance",
+            db_user="faculty_app",
+            db_password=secret_pw,
+            db_host="pg.example.invalid",
+            db_port="5432",
+            db_sslmode="verify-full",
+            db_connect_timeout="10",
+            db_application_name="facultyadvance-web",
+        )
+        self.assertEqual(cfg["ENGINE"], "django.db.backends.postgresql")
+        self.assertEqual(cfg["NAME"], "facultyadvance")
+        self.assertEqual(cfg["USER"], "faculty_app")
+        self.assertEqual(cfg["HOST"], "pg.example.invalid")
+        self.assertEqual(cfg["PORT"], "5432")
+        self.assertTrue(cfg["CONN_HEALTH_CHECKS"])
+        self.assertEqual(
+            cfg["OPTIONS"],
+            {"sslmode": "verify-full", "connect_timeout": 10, "application_name": "facultyadvance-web"},
+        )
+
 
 class EmailConfigurationTests(SimpleTestCase):
     def test_local_email_defaults_to_console_delivery(self):
@@ -240,6 +299,86 @@ class DatabaseMigrationTests(TestCase):
         )
 
         self.assertIn("Matched row counts", output.getvalue())
+
+    def test_no_pending_migrations_and_blank_unique_fields_normalize_to_null(self):
+        out = StringIO()
+        call_command("makemigrations", "core", check=True, dry_run=True, stdout=out)
+
+        u1 = User.objects.create_user(username="pg_null_code_1", password="StrongPassword123!", employee_code="", orcid_id="")
+        u2 = User.objects.create_user(username="pg_null_code_2", password="StrongPassword123!", employee_code="   ", orcid_id="   ")
+        self.assertIsNone(u1.employee_code)
+        self.assertIsNone(u2.employee_code)
+        self.assertIsNone(u1.orcid_id)
+        self.assertIsNone(u2.orcid_id)
+
+    def test_postgresql_ddl_and_audit_trigger_sql_are_compatible(self):
+        from importlib import import_module
+        from unittest.mock import MagicMock
+        from django.db import migrations as dj_migrations
+        from django.db.backends.postgresql.base import DatabaseWrapper
+        from django.db.migrations.loader import MigrationLoader
+
+        pg_conn = DatabaseWrapper(
+            {
+                "ENGINE": "django.db.backends.postgresql",
+                "NAME": "facultyadvance",
+                "USER": "postgres",
+                "PASSWORD": "",
+                "HOST": "localhost",
+                "PORT": "5432",
+                "OPTIONS": {},
+                "TIME_ZONE": "UTC",
+                "CONN_HEALTH_CHECKS": False,
+                "CONN_MAX_AGE": 0,
+                "AUTOCOMMIT": True,
+                "ATOMIC_REQUESTS": False,
+            },
+            alias="default",
+        )
+        from psycopg import sql as pg_sql
+
+        pg_conn.__dict__["pg_version"] = 160000
+        pg_conn.ensure_connection = lambda: None
+        pg_conn.ops.compose_sql = (
+            lambda query, params: query % tuple(pg_sql.quote(p, None) for p in params)
+            if params
+            else query
+        )
+
+        loader = MigrationLoader(None, ignore_no_migrations=True)
+        leaf_nodes = loader.graph.leaf_nodes("core")
+        self.assertEqual(len(leaf_nodes), 1)
+        plan = loader.graph.forwards_plan(leaf_nodes[0])
+        state = loader.project_state()
+        collected = []
+        for app_label, mig_name in plan:
+            mig = loader.get_migration(app_label, mig_name)
+            with pg_conn.schema_editor(collect_sql=True, atomic=False) as editor:
+                for operation in mig.operations:
+                    old_state = state.clone()
+                    operation.state_forwards(app_label, state)
+                    if not isinstance(operation, dj_migrations.RunPython):
+                        operation.database_forwards(app_label, editor, old_state, state)
+                if app_label == "core":
+                    collected.extend(editor.collected_sql)
+
+        full_sql = "\n".join(collected)
+        self.assertIn('CREATE TABLE "core_user"', full_sql)
+        self.assertIn("appraisal_period_end_after_start", full_sql)
+        self.assertIn("unique_active_appraisal_period", full_sql)
+
+        # Verify PostgreSQL PL/pgSQL trigger SQL in 0002
+        mig_0002 = import_module("core.migrations.0002_user_email_verified_appraisalpolicy_and_more")
+        executed_statements = []
+        mock_cursor = MagicMock()
+        mock_cursor.__enter__.return_value.execute.side_effect = lambda sql, *a: executed_statements.append(sql)
+        mock_schema_editor = MagicMock()
+        mock_schema_editor.connection.vendor = "postgresql"
+        mock_schema_editor.connection.ops.quote_name.side_effect = lambda name: f'"{name}"'
+        mock_schema_editor.connection.cursor.return_value = mock_cursor
+        mig_0002.install_audit_immutability(None, mock_schema_editor)
+        self.assertTrue(any("CREATE OR REPLACE FUNCTION core_auditevent_immutable()" in s for s in executed_statements))
+        self.assertTrue(any("CREATE TRIGGER core_auditevent_no_update_delete" in s for s in executed_statements))
 
 
 class NotificationWorkflowTests(APITestCase):

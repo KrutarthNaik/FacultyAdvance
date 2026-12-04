@@ -155,15 +155,41 @@ npm run dev
 
 Open `http://localhost:5173`.
 
-### PostgreSQL migration and production configuration
+### PostgreSQL setup and production configuration
 
-Local development continues to use `backend/db.sqlite3` and console email.
-For production, `DEBUG=False` requires PostgreSQL, a 50-character random
-`SECRET_KEY`, verified PostgreSQL TLS (`sslmode=verify-full`), HTTPS frontend
-and CSRF origins, allowed hosts, production email delivery and secure cookies.
-Set the environment out-of-band; never put live credentials in `.env` committed
-to source control. The migration rehearsal and rollback steps are in
-[docs/postgresql-migration.md](docs/postgresql-migration.md).
+Local development uses `backend/db.sqlite3` automatically when `DEBUG=True` and PostgreSQL variables are left blank—no PostgreSQL server is required for local SQLite development. The `psycopg[binary]` driver is already included in `backend/requirements.txt`.
+
+#### Quick PostgreSQL setup (local or staging/production)
+
+1. **Create a database and least-privilege PostgreSQL role** (in `psql` as an admin user):
+   ```sql
+   CREATE ROLE facultyadvance_user WITH LOGIN PASSWORD 'replace-with-strong-password';
+   CREATE DATABASE facultyadvance OWNER facultyadvance_user ENCODING 'UTF8';
+   ```
+2. **Configure `backend/.env` (or deployment environment variables)** using **either** `DATABASE_URL` **or** discrete `DB_*` settings (never commit real secrets):
+   ```ini
+   # Option A: Connection URL
+   DATABASE_URL=postgresql://facultyadvance_user:replace-with-strong-password@127.0.0.1:5432/facultyadvance?sslmode=prefer&connect_timeout=5
+
+   # Option B: Discrete variables (when DATABASE_URL is empty)
+   DB_ENGINE=postgresql
+   DB_NAME=facultyadvance
+   DB_USER=facultyadvance_user
+   DB_PASSWORD=replace-with-strong-password
+   DB_HOST=127.0.0.1
+   DB_PORT=5432
+   DB_SSLMODE=prefer
+   DATABASE_CONN_MAX_AGE=60
+   DATABASE_CONN_HEALTH_CHECKS=True
+   ```
+3. **Verify configuration and apply migrations:**
+   ```powershell
+   cd backend
+   python manage.py check
+   python manage.py migrate
+   ```
+
+For production (`DEBUG=False`), FacultyAdvance enforces PostgreSQL with verified TLS (`sslmode=verify-full` via `DATABASE_URL` or `DB_SSLMODE=verify-full`), a 50-character random `SECRET_KEY`, HTTPS frontend and CSRF origins, `ALLOWED_HOSTS`, production email delivery, and secure cookies. Set secrets out-of-band via environment variables; never commit live credentials. Detailed rehearsal and verification notes are in [docs/postgresql-migration.md](docs/postgresql-migration.md).
 
 Production evidence storage can be configured with `USE_S3_STORAGE=True` and
 the `AWS_STORAGE_BUCKET_NAME`, `AWS_S3_REGION_NAME`, and provider credentials

@@ -21,8 +21,11 @@ def install_audit_immutability(apps, schema_editor):
             )
         elif connection.vendor == "postgresql":
             cursor.execute(
-                "CREATE FUNCTION core_auditevent_immutable() RETURNS trigger "
+                "CREATE OR REPLACE FUNCTION core_auditevent_immutable() RETURNS trigger "
                 "LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'audit events are immutable'; END $$"
+            )
+            cursor.execute(
+                f"DROP TRIGGER IF EXISTS core_auditevent_no_update_delete ON {table}"
             )
             cursor.execute(
                 f"CREATE TRIGGER core_auditevent_no_update_delete "

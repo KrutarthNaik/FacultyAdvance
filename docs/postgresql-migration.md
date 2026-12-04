@@ -11,16 +11,19 @@ transport security can be supplied through `EMAIL_HOST`, `EMAIL_PORT`,
 Use an approved secret mechanism for credentials; do not put them in committed
 files.
 
-The application selects PostgreSQL only when `DATABASE_URL` is explicitly
-supplied. The URL must use the `postgres` or `postgresql` scheme and contain a
-host and database name. Supported URL options are `sslmode`, `sslrootcert`,
-`sslcert`, `sslkey`, `connect_timeout`, and `application_name`. Production
-(`DEBUG=False`) requires `sslmode=verify-full`; configure an approved
-CA/certificate path where needed. Use an institution-approved secret mechanism
-to provide database credentials; do not put real URLs in source control,
-fixtures, logs, screenshots, or shell history.
-`DATABASE_CONN_MAX_AGE` defaults to `0` and can be set to a non-negative integer
-after connection-pooling behavior is reviewed.
+The application selects PostgreSQL when `DATABASE_URL` is supplied (using the
+`postgres`, `postgresql`, or `postgresql+psycopg` scheme with a host and
+database name) or when discrete PostgreSQL environment variables (`DB_ENGINE=postgresql`,
+`DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_HOST`, `DB_PORT`, `DB_SSLMODE`) are set.
+Supported URL query options are `sslmode`, `sslrootcert`, `sslcert`, `sslkey`,
+`connect_timeout`, `application_name`, `channel_binding`, and `target_session_attrs`.
+Production (`DEBUG=False`) requires `sslmode=verify-full` (via `DATABASE_URL` or
+`DB_SSLMODE=verify-full`); configure an approved CA/certificate path where needed.
+Use an institution-approved secret mechanism to provide database credentials; do
+not put real URLs or passwords in source control, fixtures, logs, screenshots,
+or shell history. `DATABASE_CONN_MAX_AGE` defaults to `0`, and
+`DATABASE_CONN_HEALTH_CHECKS` automatically enables connection health checks on
+PostgreSQL whenever `DATABASE_CONN_MAX_AGE > 0` (or when explicitly set).
 
 The migration procedure below is for a controlled rehearsal with an isolated,
 disposable PostgreSQL database. Do not point it at production until the
