@@ -189,7 +189,7 @@ Local development uses `backend/db.sqlite3` automatically when `DEBUG=True` and 
    python manage.py migrate
    ```
 
-For production (`DEBUG=False`), FacultyAdvance enforces PostgreSQL with verified TLS (`sslmode=verify-full` via `DATABASE_URL` or `DB_SSLMODE=verify-full`), a 50-character random `SECRET_KEY`, HTTPS frontend and CSRF origins, `ALLOWED_HOSTS`, production email delivery, and secure cookies. Set secrets out-of-band via environment variables; never commit live credentials. Detailed rehearsal and verification notes are in [docs/postgresql-migration.md](docs/postgresql-migration.md).
+For production (`DEBUG=False`), FacultyAdvance enforces PostgreSQL with verified TLS (`sslmode=verify-full` via `DATABASE_URL` or `DB_SSLMODE=verify-full`), a 50-character random `SECRET_KEY`, HTTPS frontend and CSRF origins, `ALLOWED_HOSTS`, production email delivery, and secure cookies. Set secrets out-of-band via environment variables; never commit live credentials. See [docs/production-checklist.md](docs/production-checklist.md) for the pre-launch checklist and [docs/postgresql-migration.md](docs/postgresql-migration.md) for rehearsal and verification notes.
 
 Production evidence storage can be configured with `USE_S3_STORAGE=True` and
 the `AWS_STORAGE_BUCKET_NAME`, `AWS_S3_REGION_NAME`, and provider credentials

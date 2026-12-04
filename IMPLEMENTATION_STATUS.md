@@ -1,6 +1,9 @@
 # Implementation Status — FacultyAdvance
 
 ## Features Implemented
+- **Production-Readiness & Security Configuration Verification:**
+  - Verified environment-based `SECRET_KEY` (`validate_secret_key` rejecting the development key or `< 50` chars when `DEBUG=False`), `DEBUG` guard, `ALLOWED_HOSTS` enforcement, HTTPS-only `CORS_ALLOWED_ORIGINS` / `CSRF_TRUSTED_ORIGINS`, file upload validation + private `/api/evidence/{id}/preview|download/` permissions (no `/media/` public route), DRF global + scoped throttling (`auth`, `registration`, `email`), and HTTPS password-reset/email-verification URLs.
+  - Added a concise pre-launch checklist in `docs/production-checklist.md` and linked it from `README.md`.
 - **PostgreSQL Environment Configuration & Migration Compatibility:**
   - Extended `build_database_config` (`backend/config/database.py`) and `backend/config/settings.py` to configure PostgreSQL via either `DATABASE_URL` (`postgres://`, `postgresql://`, `postgresql+psycopg://`, including `sslmode`, `sslrootcert`, `sslcert`, `sslkey`, `connect_timeout`, `application_name`, `channel_binding`, `target_session_attrs`) or discrete `DB_*` environment variables (`DB_ENGINE`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_HOST`, `DB_PORT`, `DB_SSLMODE`, `DB_SSLROOTCERT`, `DB_SSLCERT`, `DB_SSLKEY`, `DB_CONNECT_TIMEOUT`, `DB_APPLICATION_NAME`), plus `DATABASE_CONN_MAX_AGE` and automatic `CONN_HEALTH_CHECKS` (`DATABASE_CONN_HEALTH_CHECKS`) when pooling is enabled.
   - Preserved `backend/db.sqlite3` as the automatic default in local development (`DEBUG=True` with PostgreSQL variables unset) and enforced `sslmode=verify-full` with non-leaking validation errors when `DEBUG=False`.
@@ -51,6 +54,7 @@
   - Read-only `department` on self-service profile APIs (`/api/auth/me/`); admin-only updates via `/api/users/{id}/` with audit logging.
 
 ## Files Modified
+- *(Production security configuration)* `docs/production-checklist.md`, `README.md`, `IMPLEMENTATION_STATUS.md`.
 - *(PostgreSQL configuration support)* `backend/config/database.py`, `backend/config/settings.py`, `backend/core/models.py`, `backend/core/serializers.py`, `backend/core/migrations/0002_user_email_verified_appraisalpolicy_and_more.py`, `backend/core/tests.py` (`DatabaseConfigurationTests`, `DatabaseMigrationTests`), `backend/.env.example`, `README.md`, `docs/postgresql-migration.md`, `IMPLEMENTATION_STATUS.md`.
 - *(Institutional analytics & exports)* `backend/core/services.py` (`build_institutional_analytics`), `backend/core/views.py` (`_resolve_institutional_scope_and_filters`, `DashboardView`, `SubmissionViewSet.export_csv`, `SubmissionViewSet.consolidated_pdf`), `backend/core/tests.py` (`InstitutionalAnalyticsAndExportTests`), `frontend/src/App.jsx` (`ReportsAnalytics`, reviewer `Dashboard` summary, nav + `/reports` route), `frontend/src/styles.css`, `frontend/src/App.test.jsx`, `IMPLEMENTATION_STATUS.md`.
 - *(Configurable appraisal criteria)* `backend/core/models.py`, `backend/core/migrations/0012_appraisalcriterion_max_points.py`, `backend/core/serializers.py`, `backend/core/services.py`, `backend/core/views.py`, `backend/core/tests.py` (`ConfigurableAppraisalCriteriaTests`), `frontend/src/App.jsx`, `frontend/src/styles.css`, `frontend/src/App.test.jsx`, `IMPLEMENTATION_STATUS.md`.
@@ -70,6 +74,7 @@
 - `core/migrations/0011_alter_review_options.py` (applied cleanly via `manage.py migrate`).
 
 ## Tests Performed
+- **Production security configuration (latest):** `manage.py check` — 0 issues; `manage.py test core.tests.ProductionSecretConfigurationTests core.tests.DeploymentSecurityTests core.tests.EmailConfigurationTests core.tests.AccountSecurityWorkflowTests core.tests.EvidenceSecurityTests` — 28/28 passed (`OK`).
 - **PostgreSQL configuration & migration compatibility (latest):** `manage.py check` — 0 issues; `manage.py makemigrations --check --dry-run` — no pending changes; `manage.py test core.tests.DatabaseConfigurationTests core.tests.DatabaseMigrationTests core.tests.DeploymentSecurityTests` — 18/18 passed (`OK`), including PostgreSQL DDL compilation across all `core` migrations (`0001`–`0012`) and PL/pgSQL audit trigger SQL verification.
 - **Institutional analytics & exports (latest):** `manage.py check` — 0 issues; `manage.py test core.tests.InstitutionalAnalyticsAndExportTests core.tests.AdministratorDashboardPermissionTests` — 8/8 passed (`OK`); `npm --prefix FacultyAdvance\frontend test` — 16/16 passed; `npm --prefix FacultyAdvance\frontend run build` — Vite built cleanly (1643 modules, 0 errors).
 - **Configurable appraisal criteria (latest):** `manage.py check` — 0 issues; `manage.py test core.tests.ConfigurableAppraisalCriteriaTests core.tests.PolicyAndAuditTests core.tests.PolicyApiTests core.tests.AppraisalScoreSnapshotTests` — 13/13 passed; `npm --prefix FacultyAdvance\frontend test` — 15/15 passed; `npm --prefix FacultyAdvance\frontend run build` — Vite built cleanly (1643 modules, 0 errors).
