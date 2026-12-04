@@ -1,10 +1,11 @@
+import csv
 import os
 import uuid
 import logging
 import hashlib
 import secrets
 from datetime import date, timedelta
-from io import BytesIO
+from io import BytesIO, StringIO
 from xml.sax.saxutils import escape
 from PIL import Image, UnidentifiedImageError
 import requests
@@ -37,6 +38,8 @@ from .models import Activity, EvidenceDocument, AppraisalPeriod, AppraisalSubmis
 from .serializers import RegisterSerializer, UserSerializer, ActivitySerializer, EvidenceSerializer, PeriodSerializer, SubmissionSerializer, ReviewSerializer, NotificationSerializer, CriterionSerializer, AppraisalPolicySerializer, StrongTokenObtainPairSerializer
 from .permissions import IsReviewerOrAdmin, IsAdminRole, IsActivityOwnerOrAdmin
 from .services import (
+    build_institutional_analytics,
+    build_rules_from_criteria,
     calculate_appraisal,
     get_active_appraisal_period,
     get_approved_policy,
@@ -896,10 +899,92 @@ class PeriodViewSet(ModelViewSet):
 
 PeriodListView = PeriodViewSet
 
-class CriterionViewSet(viewsets.ReadOnlyModelViewSet):
-    queryset = AppraisalCriterion.objects.all()
+class CriterionViewSet(ModelViewSet):
+    queryset = AppraisalCriterion.objects.all().order_by("category")
     serializer_class = CriterionSerializer
     permission_classes = [IsAdminRole]
+    http_method_names = ["get", "post", "patch", "put", "head", "options"]
+
+    def perform_create(self, serializer):
+        criterion = serializer.save()
+        record_audit_event(
+            actor=self.request.user,
+            event_type="appraisal_criterion_created",
+            instance=criterion,
+            details={
+                "category": criterion.category,
+                "points_per_item": str(criterion.points_per_item),
+                "max_points": str(criterion.max_points) if criterion.max_points is not None else None,
+                "is_enabled": criterion.is_enabled,
+            },
+        )
+
+    def perform_update(self, serializer):
+        criterion = serializer.save()
+        record_audit_event(
+            actor=self.request.user,
+            event_type="appraisal_criterion_updated",
+            instance=criterion,
+            details={
+                "category": criterion.category,
+                "points_per_item": str(criterion.points_per_item),
+                "max_points": str(criterion.max_points) if criterion.max_points is not None else None,
+                "is_enabled": criterion.is_enabled,
+            },
+        )
+
+    @action(detail=False, methods=["post"], url_path="apply_to_period", permission_classes=[IsAdminRole])
+    def apply_to_period(self, request):
+        from django.db.models import Max
+
+        period_id = request.data.get("period")
+        if period_id is not None:
+            period = get_object_or_404(AppraisalPeriod, pk=period_id)
+        else:
+            try:
+                period = get_active_appraisal_period()
+            except DjangoValidationError as error:
+                return Response({"detail": error.messages[0]}, status=status.HTTP_409_CONFLICT)
+            if period is None:
+                return Response(
+                    {"detail": "No active appraisal period is configured. Create or activate a period first."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        if not AppraisalCriterion.objects.exists():
+            return Response(
+                {"detail": "Configure at least one appraisal criterion before publishing to a period."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        rules = build_rules_from_criteria()
+        next_version = (period.policies.aggregate(max_v=Max("version"))["max_v"] or 0) + 1
+        try:
+            with transaction.atomic():
+                policy = AppraisalPolicy(
+                    period=period,
+                    version=next_version,
+                    rules=rules,
+                    status=AppraisalPolicy.Status.APPROVED,
+                    approved_by=request.user,
+                    approved_at=timezone.now(),
+                )
+                policy.save()
+                recalculate_editable_submissions_for_period(period)
+                record_audit_event(
+                    actor=request.user,
+                    event_type="appraisal_criteria_published",
+                    instance=policy,
+                    details={"period_id": period.pk, "version": policy.version},
+                )
+        except DjangoValidationError as error:
+            detail = error.message_dict if hasattr(error, "message_dict") else error.messages
+            return Response({"detail": detail}, status=status.HTTP_400_BAD_REQUEST)
+
+        return Response(
+            AppraisalPolicySerializer(policy, context={"request": request}).data,
+            status=status.HTTP_201_CREATED,
+        )
 
 class AppraisalPolicyViewSet(ModelViewSet):
     serializer_class = AppraisalPolicySerializer
@@ -943,6 +1028,120 @@ class AppraisalPolicyViewSet(ModelViewSet):
         )
         return Response(self.get_serializer(policy).data)
 
+def _sanitize_csv_cell(value):
+    text = "" if value is None else str(value)
+    if text and text[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return f"'{text}"
+    return text
+
+
+def _resolve_institutional_scope_and_filters(request):
+    """
+    Validates reviewer/admin scope and optional period, department, status, and search
+    query parameters. Returns (context_dict, error_response).
+    """
+    user = request.user
+    is_admin = bool(user.is_superuser or user.role == "ADMIN")
+    if not is_admin and user.role != "HOD":
+        return None, Response({"detail": "Only reviewers and administrators can access institutional reports."}, status=403)
+
+    requested_dept = (request.query_params.get("department") or "").strip()
+    if not is_admin:
+        own_dept = (user.department or "").strip()
+        if requested_dept and requested_dept.lower() != own_dept.lower():
+            return None, Response(
+                {"detail": "You can only access analytics and reports for your assigned department."},
+                status=403,
+            )
+        effective_dept = own_dept
+    else:
+        effective_dept = requested_dept or None
+
+    period_obj = None
+    raw_period = (request.query_params.get("period") or "").strip()
+    if raw_period:
+        try:
+            period_id = int(raw_period)
+        except ValueError:
+            return None, Response({"detail": "Invalid period filter."}, status=400)
+        period_obj = AppraisalPeriod.objects.filter(pk=period_id).first()
+        if period_obj is None:
+            return None, Response({"detail": "Appraisal period not found."}, status=404)
+
+    status_filter = (request.query_params.get("status") or "").strip().upper()
+    valid_statuses = {choice for choice, _ in AppraisalSubmission.Status.choices}
+    if status_filter and status_filter not in valid_statuses:
+        return None, Response({"detail": "Invalid submission status filter."}, status=400)
+
+    search_term = (request.query_params.get("search") or "").strip()
+
+    submissions_qs = AppraisalSubmission.objects.all()
+    activities_qs = Activity.objects.all()
+    faculty_qs = User.objects.filter(role=User.Role.FACULTY)
+
+    if not is_admin:
+        submissions_qs = submissions_qs.filter(faculty__department=user.department)
+        activities_qs = activities_qs.filter(faculty__department=user.department)
+        faculty_qs = faculty_qs.filter(department=user.department)
+    elif effective_dept:
+        if effective_dept.lower() == "unassigned":
+            submissions_qs = submissions_qs.filter(Q(faculty__department="") | Q(faculty__department__isnull=True))
+            activities_qs = activities_qs.filter(Q(faculty__department="") | Q(faculty__department__isnull=True))
+            faculty_qs = faculty_qs.filter(Q(department="") | Q(department__isnull=True))
+        else:
+            submissions_qs = submissions_qs.filter(faculty__department__iexact=effective_dept)
+            activities_qs = activities_qs.filter(faculty__department__iexact=effective_dept)
+            faculty_qs = faculty_qs.filter(department__iexact=effective_dept)
+
+    if period_obj is not None:
+        submissions_qs = submissions_qs.filter(period=period_obj)
+        activities_qs = activities_qs.filter(
+            activity_date__gte=period_obj.start_date,
+            activity_date__lte=period_obj.end_date,
+        )
+
+    if status_filter:
+        submissions_qs = submissions_qs.filter(status=status_filter)
+
+    if search_term:
+        q_filter = (
+            Q(faculty__first_name__icontains=search_term)
+            | Q(faculty__last_name__icontains=search_term)
+            | Q(faculty__employee_code__icontains=search_term)
+            | Q(faculty__department__icontains=search_term)
+            | Q(faculty__username__icontains=search_term)
+        )
+        submissions_qs = submissions_qs.filter(q_filter)
+
+    if is_admin:
+        dept_values = set(
+            d.strip()
+            for d in User.objects.filter(role=User.Role.FACULTY).values_list("department", flat=True)
+            if d and d.strip()
+        )
+        dept_values.update(
+            d.strip()
+            for d in AppraisalSubmission.objects.values_list("faculty__department", flat=True)
+            if d and d.strip()
+        )
+        available_departments = sorted(dept_values)
+    else:
+        available_departments = [user.department] if user.department else []
+
+    return {
+        "is_admin": is_admin,
+        "scope": "university" if is_admin and not effective_dept else "department",
+        "scope_department": effective_dept if is_admin else (user.department or ""),
+        "available_departments": available_departments,
+        "period": period_obj,
+        "status_filter": status_filter or None,
+        "search_term": search_term or "",
+        "submissions_qs": submissions_qs,
+        "activities_qs": activities_qs,
+        "faculty_qs": faculty_qs,
+    }, None
+
+
 class SubmissionViewSet(viewsets.ReadOnlyModelViewSet):
     serializer_class = SubmissionSerializer
     permission_classes = [IsAuthenticated]
@@ -953,7 +1152,9 @@ class SubmissionViewSet(viewsets.ReadOnlyModelViewSet):
         user = self.request.user
         qs = AppraisalSubmission.objects.select_related("faculty", "period").prefetch_related("reviews__reviewer", "snapshots")
         if user.is_superuser or user.role == "ADMIN":
-            pass
+            dept = (self.request.query_params.get("department") or "").strip()
+            if dept:
+                qs = qs.filter(faculty__department__iexact=dept)
         elif user.role == "HOD":
             qs = qs.filter(faculty__department=user.department)
         else:
@@ -961,7 +1162,217 @@ class SubmissionViewSet(viewsets.ReadOnlyModelViewSet):
         status_filter = self.request.query_params.get("status")
         if status_filter:
             qs = qs.filter(status=status_filter)
+        period_filter = (self.request.query_params.get("period") or "").strip()
+        if period_filter.isdigit():
+            qs = qs.filter(period_id=int(period_filter))
         return qs
+
+    @action(detail=False, methods=["get"], url_path="export_csv", permission_classes=[IsReviewerOrAdmin])
+    def export_csv(self, request):
+        ctx, err = _resolve_institutional_scope_and_filters(request)
+        if err is not None:
+            return err
+
+        qs = (
+            ctx["submissions_qs"]
+            .select_related("faculty", "period", "policy")
+            .prefetch_related("reviews__reviewer")
+            .order_by("faculty__department", "faculty__first_name", "-submitted_at")
+        )
+        out = StringIO()
+        writer = csv.writer(out)
+        writer.writerow([
+            "Submission ID",
+            "Employee Code",
+            "Faculty Name",
+            "Department",
+            "Designation",
+            "Appraisal Period",
+            "Policy Version",
+            "Status",
+            "Verified Score",
+            "Submitted At",
+            "Latest Decision",
+            "Latest Reviewer",
+            "Latest Comments",
+        ])
+        row_count = 0
+        for sub in qs:
+            f = sub.faculty
+            reviews = list(sub.reviews.all())
+            latest_rev = reviews[0] if reviews else None
+            reviewer_label = (
+                (latest_rev.reviewer.get_full_name() or latest_rev.reviewer.username)
+                if latest_rev and latest_rev.reviewer_id
+                else ""
+            )
+            writer.writerow([
+                sub.pk,
+                _sanitize_csv_cell(f.employee_code or ""),
+                _sanitize_csv_cell(f.get_full_name() or f.username),
+                _sanitize_csv_cell(f.department or "Unassigned"),
+                _sanitize_csv_cell(f.designation or ""),
+                _sanitize_csv_cell(sub.period.name),
+                f"v{sub.policy.version}" if sub.policy_id else "—",
+                sub.get_status_display(),
+                str(sub.total_score),
+                timezone.localtime(sub.submitted_at).strftime("%Y-%m-%d %H:%M"),
+                latest_rev.get_decision_display() if latest_rev else "",
+                _sanitize_csv_cell(reviewer_label),
+                _sanitize_csv_cell(latest_rev.comments if latest_rev else ""),
+            ])
+            row_count += 1
+
+        record_audit_event(
+            actor=request.user,
+            event_type="appraisal_csv_exported",
+            instance=request.user,
+            details={
+                "scope": ctx["scope"],
+                "department": ctx["scope_department"],
+                "period_id": ctx["period"].pk if ctx["period"] else None,
+                "status": ctx["status_filter"],
+                "row_count": row_count,
+            },
+        )
+        slug_dept = get_valid_filename((ctx["scope_department"] or "university").lower()) or "report"
+        response = HttpResponse(out.getvalue(), content_type="text/csv; charset=utf-8")
+        response["Content-Disposition"] = f'attachment; filename="appraisal-export-{slug_dept}.csv"'
+        return response
+
+    @action(detail=False, methods=["get"], url_path="consolidated_pdf", permission_classes=[IsReviewerOrAdmin])
+    def consolidated_pdf(self, request):
+        ctx, err = _resolve_institutional_scope_and_filters(request)
+        if err is not None:
+            return err
+
+        analytics = build_institutional_analytics(
+            submissions_qs=ctx["submissions_qs"],
+            faculty_qs=ctx["faculty_qs"],
+        )
+        sc = analytics["status_counts"]
+        buffer = BytesIO()
+        doc = SimpleDocTemplate(buffer, pagesize=A4, rightMargin=36, leftMargin=36, topMargin=38, bottomMargin=38)
+        styles = getSampleStyleSheet()
+        story = []
+
+        scope_title = (
+            f"Department: {ctx['scope_department']}"
+            if ctx["scope_department"]
+            else "University-Wide Consolidated Report"
+        )
+        story.append(Paragraph("FacultyAdvance — Consolidated Appraisal Report", styles["Title"]))
+        story.append(Spacer(1, 10))
+
+        meta_rows = [
+            ["Report scope", escape(scope_title)],
+            ["Appraisal period", escape(ctx["period"].name if ctx["period"] else "All appraisal periods")],
+            ["Status filter", escape(ctx["status_filter"] or "All statuses")],
+            ["Faculty in scope", str(ctx["faculty_qs"].count())],
+            ["Submissions", f"{sc['total']} total · {sc['pending']} pending · {sc['revision']} revision · {sc['approved']} approved · {sc['rejected']} rejected"],
+            ["Verified score summary", f"Total: {analytics['score_summary']['total_score']} pts · Average: {analytics['score_summary']['average_score']} pts"],
+            ["Generated at", timezone.localtime(timezone.now()).strftime("%d %b %Y, %I:%M %p")],
+        ]
+        meta_tbl = Table(meta_rows, colWidths=[145, 375])
+        meta_tbl.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (0, -1), colors.HexColor("#EAF0F8")),
+            ("GRID", (0, 0), (-1, -1), 0.4, colors.grey),
+            ("FONTSIZE", (0, 0), (-1, -1), 9),
+            ("PADDING", (0, 0), (-1, -1), 6),
+        ]))
+        story.append(meta_tbl)
+
+        if analytics["department_stats"]:
+            story.append(Spacer(1, 14))
+            story.append(Paragraph("Department-wise submission statistics", styles["Heading2"]))
+            dept_rows = [["Department", "Faculty", "Submissions", "Pending", "Revision", "Approved", "Rejected", "Avg Score"]]
+            for d in analytics["department_stats"]:
+                dept_rows.append([
+                    Paragraph(escape(d["department"]), styles["BodyText"]),
+                    str(d["faculty_count"]),
+                    str(d["submission_count"]),
+                    str(d["pending_count"]),
+                    str(d["revision_count"]),
+                    str(d["approved_count"]),
+                    str(d["rejected_count"]),
+                    str(d["average_score"]),
+                ])
+            dept_tbl = LongTable(dept_rows, repeatRows=1, colWidths=[135, 48, 62, 50, 50, 55, 55, 65])
+            dept_tbl.setStyle(TableStyle([
+                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1E3A5F")),
+                ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+                ("GRID", (0, 0), (-1, -1), 0.35, colors.grey),
+                ("FONTSIZE", (0, 0), (-1, -1), 8),
+                ("PADDING", (0, 0), (-1, -1), 5),
+            ]))
+            story.append(dept_tbl)
+
+        story.append(Spacer(1, 14))
+        story.append(Paragraph("Category-wise verified score breakdown", styles["Heading2"]))
+        cat_rows = [["Activity Category", "Verified Items", "Total Points", "Share (%)"]]
+        for c in analytics["category_breakdown"]:
+            cat_rows.append([
+                Paragraph(escape(c["label"]), styles["BodyText"]),
+                str(c["verified_count"]),
+                str(c["total_points"]),
+                f"{c['share_percent']}%",
+            ])
+        cat_tbl = Table(cat_rows, colWidths=[240, 95, 95, 90])
+        cat_tbl.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1E3A5F")),
+            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+            ("GRID", (0, 0), (-1, -1), 0.35, colors.grey),
+            ("FONTSIZE", (0, 0), (-1, -1), 8),
+            ("PADDING", (0, 0), (-1, -1), 5),
+        ]))
+        story.append(cat_tbl)
+
+        story.append(Spacer(1, 14))
+        story.append(Paragraph("Appraisal submissions roster", styles["Heading2"]))
+        roster_rows = [["Emp. Code", "Faculty", "Department", "Period", "Status", "Score"]]
+        for sub in ctx["submissions_qs"].select_related("faculty", "period").order_by("faculty__department", "faculty__first_name").iterator(chunk_size=500):
+            f = sub.faculty
+            roster_rows.append([
+                escape(f.employee_code or "—"),
+                Paragraph(escape(f.get_full_name() or f.username), styles["BodyText"]),
+                Paragraph(escape(f.department or "Unassigned"), styles["BodyText"]),
+                Paragraph(escape(sub.period.name), styles["BodyText"]),
+                escape(sub.get_status_display()),
+                str(sub.total_score),
+            ])
+        if len(roster_rows) == 1:
+            story.append(Paragraph("No appraisal submissions match the selected filters.", styles["BodyText"]))
+        else:
+            roster_tbl = LongTable(roster_rows, repeatRows=1, colWidths=[65, 130, 110, 95, 70, 50])
+            roster_tbl.setStyle(TableStyle([
+                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1E3A5F")),
+                ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+                ("GRID", (0, 0), (-1, -1), 0.35, colors.grey),
+                ("FONTSIZE", (0, 0), (-1, -1), 8),
+                ("PADDING", (0, 0), (-1, -1), 5),
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ]))
+            story.append(roster_tbl)
+
+        doc.build(story)
+        pdf_bytes = buffer.getvalue()
+        buffer.close()
+
+        record_audit_event(
+            actor=request.user,
+            event_type="consolidated_report_exported",
+            instance=request.user,
+            details={
+                "scope": ctx["scope"],
+                "department": ctx["scope_department"],
+                "period_id": ctx["period"].pk if ctx["period"] else None,
+                "status": ctx["status_filter"],
+            },
+        )
+        slug_dept = get_valid_filename((ctx["scope_department"] or "university").lower()) or "report"
+        response = HttpResponse(pdf_bytes, content_type="application/pdf")
+        response["Content-Disposition"] = f'attachment; filename="consolidated-appraisal-report-{slug_dept}.pdf"'
+        return response
     @action(detail=False, methods=["post"], url_path="submit")
     def submit_appraisal(self, request):
         if request.user.role != "FACULTY":
@@ -1102,12 +1513,30 @@ class DashboardView(APIView):
             )
             data = {"role": user.role, "activity_count": activities.count(), "verified_activities": activities.filter(verification_status="VERIFIED").count(), "publication_count": activities.filter(category="PUBLICATION").count(), "project_count": activities.filter(category="PROJECT").count(), "submission_count": submissions.count(), "latest_submission": SubmissionSerializer(latest_sub).data if latest_sub else None, "score": score}
         else:
-            submissions = AppraisalSubmission.objects.all()
-            activities = Activity.objects.all()
-            if user.role == "HOD" and not user.is_superuser:
-                submissions = submissions.filter(faculty__department=user.department)
-                activities = activities.filter(faculty__department=user.department)
-            data = {"role": user.role, "faculty_count": User.objects.filter(role="FACULTY", **({"department": user.department} if user.role == "HOD" else {})).count(), "submission_count": submissions.count(), "pending_count": submissions.exclude(status__in=["APPROVED", "REJECTED"]).count(), "approved_count": submissions.filter(status="APPROVED").count(), "activity_count": activities.count()}
+            ctx, err = _resolve_institutional_scope_and_filters(request)
+            if err is not None:
+                return err
+            analytics = build_institutional_analytics(
+                submissions_qs=ctx["submissions_qs"],
+                faculty_qs=ctx["faculty_qs"],
+            )
+            sc = analytics["status_counts"]
+            data = {
+                "role": user.role,
+                "scope": ctx["scope"],
+                "scope_department": ctx["scope_department"],
+                "available_departments": ctx["available_departments"],
+                "faculty_count": ctx["faculty_qs"].count(),
+                "submission_count": sc["total"],
+                "submitted_count": sc["submitted"],
+                "under_review_count": sc["under_review"],
+                "pending_count": sc["pending"],
+                "revision_count": sc["revision"],
+                "approved_count": sc["approved"],
+                "rejected_count": sc["rejected"],
+                "activity_count": ctx["activities_qs"].count(),
+                **analytics,
+            }
         return Response(data)
 
 class NotificationViewSet(viewsets.ReadOnlyModelViewSet):

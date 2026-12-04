@@ -1,6 +1,16 @@
 # Implementation Status — FacultyAdvance
 
 ## Features Implemented
+- **Institutional Appraisal Analytics, CSV Exports & Consolidated Department/University Reports (`/reports`):**
+  - Added `build_institutional_analytics` (`backend/core/services.py`) using database `aggregate()` / `values().annotate()` for submission, pending (`SUBMITTED` + `UNDER_REVIEW` + `REVISION`), revision-requested, approved, and rejected counts, department-wise statistics (`faculty_count`, `submission_count`, `pending_count`, `revision_count`, `approved_count`, `rejected_count`, `average_score`, `total_score`), and category-wise verified score breakdowns reusing stored `score_snapshot["breakdown"]` / `calculate_appraisal` without duplicating scoring rules.
+  - Extended `DashboardView` (`GET /api/dashboard/?period=&department=&status=&search=`) and `SubmissionViewSet` (`GET /api/submissions/export_csv/` with formula-injection sanitization and `GET /api/submissions/consolidated_pdf/` reusing ReportLab, audited as `appraisal_csv_exported` and `consolidated_report_exported`).
+  - Enforced strict role/department scoping: `FACULTY` cannot access exports or institutional analytics (`403`); `HOD` users are strictly scoped to their assigned department (`403` if requesting another department); only `ADMIN` users can view university-wide cross-department analytics and filter across departments.
+  - Added `<ReportsAnalytics />` (`frontend/src/App.jsx`, `frontend/src/styles.css`) for reviewers and administrators with period/department/status filters, KPI cards, lightweight CSS horizontal bar charts, department comparison table, CSV export, and consolidated PDF download.
+- **Configurable Appraisal Criteria & Enriched Category Score Breakdown:**
+  - Extended `AppraisalCriterion` (`backend/core/models.py`, migration `0012`) with optional `max_points` (category-wise maximum cap; `null` for uncapped) and model/serializer validation rejecting negative points, negative caps, `max_points < points_per_item` for enabled categories, and unknown categories across both `AppraisalCriterion` and `AppraisalPolicy`.
+  - Upgraded `CriterionViewSet` (`backend/core/views.py`) to an admin-only `ModelViewSet` with audit logging (`appraisal_criterion_created`, `appraisal_criterion_updated`) plus `POST /api/criteria/apply_to_period/` (`appraisal_criteria_published`) to mint an approved period `AppraisalPolicy` version from configured university criteria without hardcoding UGC/CAS numbers.
+  - Updated `calculate_appraisal` (`backend/core/services.py`) so verified activities remain the sole scoring basis, approved period policies take precedence (preserving immutable `AppraisalSubmissionSnapshot` compatibility), configured `AppraisalCriterion` rows serve as the fallback when no period policy is published yet, and each category breakdown row exposes `raw_subtotal`, `max_points`, `is_capped`, and `is_enabled` alongside `points_per_item` and `subtotal`.
+  - Added inline criteria configuration & active-period publishing in `AdminCriteriaTab` (`/administration`), a structured per-category points/cap table + `"Load university criteria"` helper in `CriteriaManagement` (`/criteria`), and cap/disabled badges + total row in the faculty `Score breakdown` panel (`frontend/src/App.jsx`, `frontend/src/styles.css`).
 - **University Administrator Dashboard (`/administration`, ADMIN only):**
   - New `AdminDashboard` in `frontend/src/App.jsx` with four tabs reusing existing APIs: **Faculty accounts** and **HOD accounts** (`GET /api/users/?role=&search=&page=`, paginated, searchable), per-account **department assignment** (`PATCH /api/users/{id}/`, audited as `account_updated`), **Appraisal periods** listing/creation/editing/activation (`/api/periods/`, `/activate/`), and **Appraisal criteria** listing (`GET /api/criteria/`) with a link to the existing policy editor (`/criteria`) for scoring management.
   - Only backend change: optional `role` filter on `UserViewSet.get_queryset` (`backend/core/views.py`); no new endpoints, models, or migrations. All endpoints remain `IsAdminRole`; period reads stay open to authenticated users as before.
@@ -35,6 +45,8 @@
   - Read-only `department` on self-service profile APIs (`/api/auth/me/`); admin-only updates via `/api/users/{id}/` with audit logging.
 
 ## Files Modified
+- *(Institutional analytics & exports)* `backend/core/services.py` (`build_institutional_analytics`), `backend/core/views.py` (`_resolve_institutional_scope_and_filters`, `DashboardView`, `SubmissionViewSet.export_csv`, `SubmissionViewSet.consolidated_pdf`), `backend/core/tests.py` (`InstitutionalAnalyticsAndExportTests`), `frontend/src/App.jsx` (`ReportsAnalytics`, reviewer `Dashboard` summary, nav + `/reports` route), `frontend/src/styles.css`, `frontend/src/App.test.jsx`, `IMPLEMENTATION_STATUS.md`.
+- *(Configurable appraisal criteria)* `backend/core/models.py`, `backend/core/migrations/0012_appraisalcriterion_max_points.py`, `backend/core/serializers.py`, `backend/core/services.py`, `backend/core/views.py`, `backend/core/tests.py` (`ConfigurableAppraisalCriteriaTests`), `frontend/src/App.jsx`, `frontend/src/styles.css`, `frontend/src/App.test.jsx`, `IMPLEMENTATION_STATUS.md`.
 - *(Admin dashboard)* `backend/core/views.py` (role filter on `UserViewSet`), `backend/core/tests.py` (`AdministratorDashboardPermissionTests`), `frontend/src/App.jsx` (`AdminDashboard`, `AdminAccountsTab`, `AdminPeriodsTab`, `AdminCriteriaTab`, nav + route), `frontend/src/App.test.jsx` (admin dashboard + access-hiding tests), `IMPLEMENTATION_STATUS.md`.
 - `backend/core/models.py`: Added deterministic `["-created_at", "-id"]` ordering and immutability guards on `Review`.
 - `backend/core/migrations/0011_alter_review_options.py`: Metadata migration for `Review` ordering.
@@ -47,9 +59,12 @@
 - `IMPLEMENTATION_STATUS.md`: Updated implementation status.
 
 ## Database Migrations
+- `core/migrations/0012_appraisalcriterion_max_points.py` (applied cleanly via `manage.py migrate`).
 - `core/migrations/0011_alter_review_options.py` (applied cleanly via `manage.py migrate`).
 
 ## Tests Performed
+- **Institutional analytics & exports (latest):** `manage.py check` — 0 issues; `manage.py test core.tests.InstitutionalAnalyticsAndExportTests core.tests.AdministratorDashboardPermissionTests` — 8/8 passed (`OK`); `npm --prefix FacultyAdvance\frontend test` — 16/16 passed; `npm --prefix FacultyAdvance\frontend run build` — Vite built cleanly (1643 modules, 0 errors).
+- **Configurable appraisal criteria (latest):** `manage.py check` — 0 issues; `manage.py test core.tests.ConfigurableAppraisalCriteriaTests core.tests.PolicyAndAuditTests core.tests.PolicyApiTests core.tests.AppraisalScoreSnapshotTests` — 13/13 passed; `npm --prefix FacultyAdvance\frontend test` — 15/15 passed; `npm --prefix FacultyAdvance\frontend run build` — Vite built cleanly (1643 modules, 0 errors).
 - **Admin dashboard (latest):** `manage.py test core.tests.AdministratorDashboardPermissionTests core.tests.DepartmentSecurityTests core.tests.SingleActiveAppraisalPeriodTests` — 16/16 passed; `npm --prefix FacultyAdvance\frontend test` — 14/14 passed; `npm --prefix FacultyAdvance\frontend run build` — Vite built cleanly (1643 modules).
 - **Django System Check:** `python FacultyAdvance\backend\manage.py check` — 0 issues.
 - **Backend Review History & Permission Tests:** `python FacultyAdvance\backend\manage.py test core.tests.AppraisalRevisionWorkflowTests` — 6/6 passed (`OK`).

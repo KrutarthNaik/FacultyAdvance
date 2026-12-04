@@ -789,4 +789,190 @@ describe('sign-in experience', () => {
       vi.clearAllMocks()
     }
   })
+
+  it('validates configurable category criteria, publishes to active period, and displays capped breakdown', async () => {
+    localStorage.setItem('access_token', 'admin-token')
+    window.history.replaceState({}, '', '/administration')
+
+    let criteriaRows = [
+      { id: 1, category: 'PUBLICATION', category_label: 'Research publication', points_per_item: '10.00', max_points: '25.00', description: 'Peer-reviewed', is_enabled: true },
+    ]
+
+    api.get.mockImplementation((url) => {
+      if (url === 'auth/me/') return Promise.resolve({ data: { id: 1, username: 'admin', role: 'ADMIN', first_name: 'Uma' } })
+      if (url === 'notifications/') return Promise.resolve({ data: { count: 0, unread_count: 0, results: [] } })
+      if (url === 'users/') return Promise.resolve({ data: { count: 0, next: null, previous: null, results: [] } })
+      if (url === 'criteria/') return Promise.resolve({ data: { results: criteriaRows } })
+      return Promise.reject(new Error(`Unexpected GET ${url}`))
+    })
+    api.patch.mockImplementation((url, payload) => {
+      criteriaRows = criteriaRows.map((c) => (c.id === 1 ? { ...c, ...payload } : c))
+      return Promise.resolve({ data: criteriaRows[0] })
+    })
+    api.post.mockImplementation((url) => {
+      if (url === 'criteria/apply_to_period/') return Promise.resolve({ data: { id: 4, version: 2, status: 'APPROVED' } })
+      return Promise.reject(new Error(`Unexpected POST ${url}`))
+    })
+
+    const user = userEvent.setup()
+    const { unmount } = render(<BrowserRouter><App /></BrowserRouter>)
+
+    await user.click(await screen.findByRole('tab', { name: 'Appraisal criteria' }))
+    expect(await screen.findByText('Research publication')).toBeVisible()
+
+    await user.click(screen.getByRole('button', { name: 'Configure Research publication' }))
+    const ptsInput = screen.getByLabelText('Points per item for Research publication')
+    const maxInput = screen.getByLabelText('Maximum score for Research publication')
+
+    // Invalid: max_points < points_per_item shows validation error
+    await user.clear(ptsInput)
+    await user.type(ptsInput, '20')
+    await user.clear(maxInput)
+    await user.type(maxInput, '10')
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent(/cannot be less than points per item/i)
+
+    // Valid cap >= points_per_item saves and publishes
+    await user.clear(maxInput)
+    await user.type(maxInput, '40')
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(api.patch).toHaveBeenCalledWith('criteria/1/', {
+      category: 'PUBLICATION',
+      points_per_item: 20,
+      max_points: 40,
+      description: 'Peer-reviewed',
+      is_enabled: true,
+    }))
+
+    await user.click(screen.getByRole('button', { name: 'Publish to active period' }))
+    await waitFor(() => expect(api.post).toHaveBeenCalledWith('criteria/apply_to_period/', {}))
+    expect(await screen.findByText(/Published configured criteria as approved policy version 2/i)).toBeVisible()
+    unmount()
+
+    // Faculty score breakdown displays per-item points, category max cap, and capped indicator
+    localStorage.setItem('access_token', 'faculty-token')
+    window.history.replaceState({}, '', '/appraisal')
+    api.get.mockImplementation((url) => {
+      if (url === 'auth/me/') return Promise.resolve({ data: { id: 3, username: 'faculty', role: 'FACULTY', first_name: 'Aarav' } })
+      if (url === 'notifications/') return Promise.resolve({ data: { count: 0, unread_count: 0, results: [] } })
+      if (url === 'periods/') return Promise.resolve({ data: { results: [{ id: 2, name: 'AY 2026-27', start_date: '2026-04-01', end_date: '2027-03-31', is_active: true }] } })
+      if (url === 'submissions/') return Promise.resolve({ data: { results: [] } })
+      if (url === 'score/') {
+        return Promise.resolve({
+          data: {
+            total_score: '25',
+            policy: { configured: true, name: 'AY 2026-27', version: 2 },
+            breakdown: [
+              { category: 'PUBLICATION', label: 'Research publication', verified_count: 3, points_per_item: '10', raw_subtotal: '30', max_points: '25', is_capped: true, is_enabled: true, subtotal: '25' },
+              { category: 'SEMINAR', label: 'Seminar / Conference', verified_count: 1, points_per_item: '0', raw_subtotal: '0', max_points: null, is_capped: false, is_enabled: false, subtotal: '0' },
+            ],
+          },
+        })
+      }
+      return Promise.reject(new Error(`Unexpected GET ${url}`))
+    })
+
+    render(<BrowserRouter><App /></BrowserRouter>)
+    expect(await screen.findByText('Capped at 25')).toBeVisible()
+    expect(screen.getByText('Disabled')).toBeVisible()
+    expect(screen.getByText('25 pts')).toBeVisible()
+  })
+
+  it('renders institutional analytics, enforces department scope UI, and exports CSV and consolidated PDF', async () => {
+    const originalCreateObjectURL = URL.createObjectURL
+    const originalRevokeObjectURL = URL.revokeObjectURL
+    URL.createObjectURL = vi.fn(() => 'blob:report-download')
+    URL.revokeObjectURL = vi.fn()
+
+    try {
+      // 1. Admin gets university-wide analytics, department filter, CSV & consolidated PDF exports
+      localStorage.setItem('access_token', 'admin-token')
+      window.history.replaceState({}, '', '/reports')
+      api.get.mockImplementation((url) => {
+        if (url === 'auth/me/') return Promise.resolve({ data: { id: 1, username: 'admin', role: 'ADMIN', first_name: 'Uma' } })
+        if (url === 'notifications/') return Promise.resolve({ data: { count: 0, unread_count: 0, results: [] } })
+        if (url === 'periods/') return Promise.resolve({ data: { results: [{ id: 2, name: 'AY 2026-27', is_active: true }] } })
+        if (url === 'dashboard/') {
+          return Promise.resolve({
+            data: {
+              role: 'ADMIN',
+              scope: 'university',
+              available_departments: ['Chemistry', 'Physics'],
+              faculty_count: 5,
+              submission_count: 4,
+              status_counts: { total: 4, submitted: 1, under_review: 0, revision: 1, pending: 2, approved: 1, rejected: 1 },
+              score_summary: { total_score: '65', average_score: '16.25' },
+              department_stats: [
+                { department: 'Chemistry', faculty_count: 2, submission_count: 2, pending_count: 1, revision_count: 0, approved_count: 0, rejected_count: 1, average_score: '7.5' },
+                { department: 'Physics', faculty_count: 3, submission_count: 2, pending_count: 1, revision_count: 1, approved_count: 1, rejected_count: 0, average_score: '25' },
+              ],
+              category_breakdown: [
+                { category: 'PUBLICATION', label: 'Research publication', verified_count: 4, total_points: '35', share_percent: 53.8 },
+              ],
+            },
+          })
+        }
+        if (url === 'submissions/export_csv/') return Promise.resolve({ data: new Blob(['id,code'], { type: 'text/csv' }) })
+        if (url === 'submissions/consolidated_pdf/') return Promise.resolve({ data: new Blob(['%PDF-1.4'], { type: 'application/pdf' }) })
+        return Promise.reject(new Error(`Unexpected GET ${url}`))
+      })
+
+      const user = userEvent.setup()
+      const { unmount } = render(<BrowserRouter><App /></BrowserRouter>)
+
+      expect(await screen.findByRole('heading', { name: 'Institutional analytics & reports', level: 2 })).toBeVisible()
+      expect(await screen.findByText('35 pts')).toBeVisible()
+      expect(screen.getByLabelText('Filter by department')).toBeVisible()
+
+      await user.selectOptions(screen.getByLabelText('Filter by department'), 'Physics')
+      await waitFor(() => expect(api.get).toHaveBeenCalledWith('dashboard/', { params: { department: 'Physics' } }))
+
+      await user.click(screen.getByRole('button', { name: /Export CSV/i }))
+      await waitFor(() => expect(api.get).toHaveBeenCalledWith('submissions/export_csv/', {
+        params: { department: 'Physics' },
+        responseType: 'blob',
+      }))
+
+      await user.click(screen.getByRole('button', { name: /Consolidated PDF/i }))
+      await waitFor(() => expect(api.get).toHaveBeenCalledWith('submissions/consolidated_pdf/', {
+        params: { department: 'Physics' },
+        responseType: 'blob',
+      }))
+      unmount()
+
+      // 2. HOD sees department-scoped view without cross-department dropdown
+      vi.clearAllMocks()
+      localStorage.setItem('access_token', 'hod-token')
+      window.history.replaceState({}, '', '/reports')
+      api.get.mockImplementation((url) => {
+        if (url === 'auth/me/') return Promise.resolve({ data: { id: 2, username: 'hod', role: 'HOD', department: 'Physics', first_name: 'Hari' } })
+        if (url === 'notifications/') return Promise.resolve({ data: { count: 0, unread_count: 0, results: [] } })
+        if (url === 'periods/') return Promise.resolve({ data: { results: [] } })
+        if (url === 'dashboard/') {
+          return Promise.resolve({
+            data: {
+              role: 'HOD',
+              scope: 'department',
+              scope_department: 'Physics',
+              faculty_count: 3,
+              submission_count: 2,
+              status_counts: { total: 2, submitted: 0, under_review: 0, revision: 1, pending: 1, approved: 1, rejected: 0 },
+              score_summary: { total_score: '50', average_score: '25' },
+              department_stats: [{ department: 'Physics', faculty_count: 3, submission_count: 2, pending_count: 1, revision_count: 1, approved_count: 1, rejected_count: 0, average_score: '25' }],
+              category_breakdown: [],
+            },
+          })
+        }
+        return Promise.reject(new Error(`Unexpected GET ${url}`))
+      })
+
+      render(<BrowserRouter><App /></BrowserRouter>)
+      expect(await screen.findByRole('heading', { name: 'Department analytics & reports', level: 2 })).toBeVisible()
+      expect(screen.queryByLabelText('Filter by department')).not.toBeInTheDocument()
+      expect(screen.getByLabelText('Scoped department')).toHaveTextContent('Department: Physics')
+    } finally {
+      URL.createObjectURL = originalCreateObjectURL
+      URL.revokeObjectURL = originalRevokeObjectURL
+    }
+  })
 })

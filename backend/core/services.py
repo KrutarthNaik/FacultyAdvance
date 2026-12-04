@@ -16,6 +16,7 @@ from django.utils import timezone
 from .models import (
     Activity,
     ActivityRevision,
+    AppraisalCriterion,
     AppraisalPeriod,
     AppraisalPolicy,
     AppraisalSubmission,
@@ -144,9 +145,52 @@ def get_approved_policy(period):
     )
 
 
+def _fmt_score_decimal(value):
+    dec = Decimal(str(value))
+    if dec == 0:
+        return "0"
+    return format(dec.normalize(), "f")
+
+
+def build_rules_from_criteria(criteria_qs=None):
+    criteria = list(criteria_qs if criteria_qs is not None else AppraisalCriterion.objects.all())
+    by_cat = {c.category: c for c in criteria}
+    rules = {}
+    for category, _ in Activity.Category.choices:
+        item = by_cat.get(category)
+        if item is None or not item.is_enabled:
+            rules[category] = {
+                "points_per_item": 0,
+                "max_points": None,
+                "is_enabled": False if item is not None else True,
+            }
+        else:
+            pts = float(item.points_per_item) if item.points_per_item % 1 else int(item.points_per_item)
+            cap = (
+                None
+                if item.max_points is None
+                else (float(item.max_points) if item.max_points % 1 else int(item.max_points))
+            )
+            rules[category] = {
+                "points_per_item": pts,
+                "max_points": cap,
+                "is_enabled": True,
+            }
+    return rules
+
+
 def calculate_appraisal(faculty, period=None, policy=None):
     if period is not None and policy is None:
         policy = get_approved_policy(period)
+
+    criteria_by_cat = {}
+    using_criteria_fallback = False
+    if policy is None:
+        criteria_rows = list(AppraisalCriterion.objects.all())
+        if criteria_rows:
+            using_criteria_fallback = True
+            criteria_by_cat = {c.category: c for c in criteria_rows}
+
     activity_qs = Activity.objects.filter(
         faculty=faculty,
         verification_status=Activity.Verification.VERIFIED,
@@ -160,34 +204,64 @@ def calculate_appraisal(faculty, period=None, policy=None):
     total = Decimal("0")
     for category, label in Activity.Category.choices:
         count = activity_qs.filter(category=category).count()
-        rule = policy.rules.get(category, {}) if policy else {}
-        points = Decimal(str(rule.get("points_per_item", 0)))
-        subtotal = points * count
-        cap = rule.get("max_points")
-        if cap is not None:
-            subtotal = min(subtotal, Decimal(str(cap)))
+        is_enabled = True
+        cap_decimal = None
+        if policy is not None:
+            rule = policy.rules.get(category, {})
+            is_enabled = bool(rule.get("is_enabled", True))
+            points = Decimal(str(rule.get("points_per_item", 0))) if is_enabled else Decimal("0")
+            cap = rule.get("max_points")
+            if cap is not None and is_enabled:
+                cap_decimal = Decimal(str(cap))
+        elif using_criteria_fallback:
+            crit = criteria_by_cat.get(category)
+            if crit is None or not crit.is_enabled:
+                is_enabled = False if crit is not None else True
+                points = Decimal("0")
+            else:
+                points = Decimal(str(crit.points_per_item))
+                if crit.max_points is not None:
+                    cap_decimal = Decimal(str(crit.max_points))
+        else:
+            points = Decimal("0")
+
+        raw_subtotal = points * count
+        subtotal = min(raw_subtotal, cap_decimal) if cap_decimal is not None else raw_subtotal
         total += subtotal
         rows.append(
             {
                 "category": category,
                 "label": label,
                 "verified_count": count,
-                "points_per_item": str(points),
-                "subtotal": str(subtotal),
+                "points_per_item": _fmt_score_decimal(points),
+                "raw_subtotal": _fmt_score_decimal(raw_subtotal),
+                "max_points": _fmt_score_decimal(cap_decimal) if cap_decimal is not None else None,
+                "is_capped": bool(cap_decimal is not None and raw_subtotal > cap_decimal),
+                "is_enabled": is_enabled,
+                "subtotal": _fmt_score_decimal(subtotal),
             }
         )
+    configured = policy is not None or using_criteria_fallback
     return {
-        "total_score": str(total),
+        "total_score": _fmt_score_decimal(total),
         "breakdown": rows,
         "policy": {
-            "configured": policy is not None,
-            "name": policy.period.name if policy else None,
+            "configured": configured,
+            "name": (
+                policy.period.name
+                if policy
+                else (period.name if using_criteria_fallback and period else ("University criteria" if using_criteria_fallback else None))
+            ),
             "version": policy.version if policy else None,
         },
         "note": (
             "Only verified activities are included under the approved period-specific appraisal policy."
             if policy
-            else "No approved appraisal policy is configured for this period. Scores are unavailable until an administrator approves a policy."
+            else (
+                "Only verified activities are included under the configured university appraisal criteria."
+                if using_criteria_fallback
+                else "No approved appraisal policy is configured for this period. Scores are unavailable until an administrator approves a policy."
+            )
         ),
     }
 
@@ -411,3 +485,189 @@ def verify_audit_chain():
             return False
         previous_hash = event.entry_hash
     return True
+
+
+def build_institutional_analytics(*, submissions_qs, faculty_qs):
+    """
+    Aggregates submission status counts, department-wise statistics, and
+    category-wise verified score breakdown using DB aggregation and stored
+    score snapshots (falling back to calculate_appraisal without duplicating logic).
+    """
+    from django.db.models import Avg, Count, Q, Sum
+
+    agg = submissions_qs.aggregate(
+        total=Count("id"),
+        submitted=Count("id", filter=Q(status=AppraisalSubmission.Status.SUBMITTED)),
+        under_review=Count("id", filter=Q(status=AppraisalSubmission.Status.UNDER_REVIEW)),
+        revision=Count("id", filter=Q(status=AppraisalSubmission.Status.REVISION)),
+        approved=Count("id", filter=Q(status=AppraisalSubmission.Status.APPROVED)),
+        rejected=Count("id", filter=Q(status=AppraisalSubmission.Status.REJECTED)),
+        pending=Count(
+            "id",
+            filter=~Q(
+                status__in=[
+                    AppraisalSubmission.Status.APPROVED,
+                    AppraisalSubmission.Status.REJECTED,
+                ]
+            ),
+        ),
+        score_sum=Sum("total_score"),
+        score_avg=Avg("total_score"),
+    )
+
+    total_score_dec = Decimal(str(agg["score_sum"] or 0)).quantize(Decimal("0.01"))
+    avg_score_dec = Decimal(str(agg["score_avg"] or 0)).quantize(Decimal("0.01"))
+
+    faculty_by_dept = {}
+    for row in faculty_qs.values("department").annotate(cnt=Count("id")):
+        dept_label = (row["department"] or "").strip() or "Unassigned"
+        faculty_by_dept[dept_label] = faculty_by_dept.get(dept_label, 0) + row["cnt"]
+
+    dept_sub_rows = submissions_qs.values("faculty__department").annotate(
+        submission_count=Count("id"),
+        submitted_count=Count("id", filter=Q(status=AppraisalSubmission.Status.SUBMITTED)),
+        under_review_count=Count("id", filter=Q(status=AppraisalSubmission.Status.UNDER_REVIEW)),
+        revision_count=Count("id", filter=Q(status=AppraisalSubmission.Status.REVISION)),
+        approved_count=Count("id", filter=Q(status=AppraisalSubmission.Status.APPROVED)),
+        rejected_count=Count("id", filter=Q(status=AppraisalSubmission.Status.REJECTED)),
+        pending_count=Count(
+            "id",
+            filter=~Q(
+                status__in=[
+                    AppraisalSubmission.Status.APPROVED,
+                    AppraisalSubmission.Status.REJECTED,
+                ]
+            ),
+        ),
+        dept_score_sum=Sum("total_score"),
+    )
+
+    dept_map = {}
+    for dept_name, f_cnt in faculty_by_dept.items():
+        dept_map[dept_name] = {
+            "department": dept_name,
+            "faculty_count": f_cnt,
+            "submission_count": 0,
+            "submitted_count": 0,
+            "under_review_count": 0,
+            "pending_count": 0,
+            "revision_count": 0,
+            "approved_count": 0,
+            "rejected_count": 0,
+            "total_score": "0",
+            "average_score": "0",
+        }
+
+    for row in dept_sub_rows:
+        dept_label = (row["faculty__department"] or "").strip() or "Unassigned"
+        entry = dept_map.setdefault(
+            dept_label,
+            {
+                "department": dept_label,
+                "faculty_count": 0,
+                "submission_count": 0,
+                "submitted_count": 0,
+                "under_review_count": 0,
+                "pending_count": 0,
+                "revision_count": 0,
+                "approved_count": 0,
+                "rejected_count": 0,
+                "total_score": "0",
+                "average_score": "0",
+            },
+        )
+        entry["submission_count"] += row["submission_count"]
+        entry["submitted_count"] += row["submitted_count"]
+        entry["under_review_count"] += row["under_review_count"]
+        entry["pending_count"] += row["pending_count"]
+        entry["revision_count"] += row["revision_count"]
+        entry["approved_count"] += row["approved_count"]
+        entry["rejected_count"] += row["rejected_count"]
+        d_tot = (
+            Decimal(str(entry["total_score"])) + Decimal(str(row["dept_score_sum"] or 0))
+        ).quantize(Decimal("0.01"))
+        d_avg = (
+            (d_tot / Decimal(entry["submission_count"])).quantize(Decimal("0.01"))
+            if entry["submission_count"] > 0
+            else Decimal("0")
+        )
+        entry["total_score"] = _fmt_score_decimal(d_tot)
+        entry["average_score"] = _fmt_score_decimal(d_avg)
+
+    department_stats = [dept_map[k] for k in sorted(dept_map.keys())]
+
+    cat_totals = {
+        cat: {
+            "category": cat,
+            "label": label,
+            "verified_count": 0,
+            "points_dec": Decimal("0"),
+            "contributing_submissions": 0,
+        }
+        for cat, label in Activity.Category.choices
+    }
+
+    for sub in submissions_qs.select_related("faculty", "period", "policy__period").iterator(chunk_size=200):
+        snap_breakdown = (
+            sub.score_snapshot.get("breakdown")
+            if isinstance(sub.score_snapshot, dict)
+            and sub.status not in AppraisalSubmission.EDITABLE_STATUSES
+            else None
+        )
+        breakdown_rows = (
+            snap_breakdown
+            if isinstance(snap_breakdown, list) and snap_breakdown
+            else calculate_appraisal(sub.faculty, sub.period, sub.policy)["breakdown"]
+        )
+        for item in breakdown_rows:
+            cat = item.get("category")
+            if cat not in cat_totals:
+                continue
+            v_cnt = int(item.get("verified_count") or 0)
+            pts = Decimal(str(item.get("subtotal") or 0))
+            cat_totals[cat]["verified_count"] += v_cnt
+            cat_totals[cat]["points_dec"] += pts
+            if pts > 0:
+                cat_totals[cat]["contributing_submissions"] += 1
+
+    grand_cat_points = sum((v["points_dec"] for v in cat_totals.values()), Decimal("0"))
+    category_breakdown = []
+    for cat, _ in Activity.Category.choices:
+        entry = cat_totals[cat]
+        pts_dec = entry["points_dec"].quantize(Decimal("0.01"))
+        share = (
+            float((pts_dec * Decimal("100") / grand_cat_points).quantize(Decimal("0.1")))
+            if grand_cat_points > 0
+            else 0.0
+        )
+        category_breakdown.append(
+            {
+                "category": entry["category"],
+                "label": entry["label"],
+                "verified_count": entry["verified_count"],
+                "total_points": _fmt_score_decimal(pts_dec),
+                "contributing_submissions": entry["contributing_submissions"],
+                "share_percent": share,
+            }
+        )
+
+    status_counts = {
+        "total": agg["total"] or 0,
+        "submitted": agg["submitted"] or 0,
+        "under_review": agg["under_review"] or 0,
+        "awaiting_reviewer": (agg["submitted"] or 0) + (agg["under_review"] or 0),
+        "revision": agg["revision"] or 0,
+        "pending": agg["pending"] or 0,
+        "approved": agg["approved"] or 0,
+        "rejected": agg["rejected"] or 0,
+    }
+
+    return {
+        "status_counts": status_counts,
+        "score_summary": {
+            "total_score": _fmt_score_decimal(total_score_dec),
+            "average_score": _fmt_score_decimal(avg_score_dec),
+        },
+        "department_stats": department_stats,
+        "category_breakdown": category_breakdown,
+    }

@@ -3021,3 +3021,449 @@ class AdministratorDashboardPermissionTests(APITestCase):
         )
         self.assertEqual(invalid.status_code, 400)
         self.assertEqual(self.client.get("/api/criteria/").status_code, 200)
+
+
+class ConfigurableAppraisalCriteriaTests(APITestCase):
+    """Tests configurable category points, category max caps, validation, breakdown, and snapshot compatibility."""
+
+    def setUp(self):
+        self.admin = User.objects.create_user(
+            username="crit_admin",
+            email="crit_admin@example.edu",
+            password="SecurePassword123!",
+            role=User.Role.ADMIN,
+            department="Administration",
+            email_verified=True,
+        )
+        self.hod = User.objects.create_user(
+            username="crit_hod",
+            email="crit_hod@example.edu",
+            password="SecurePassword123!",
+            role=User.Role.HOD,
+            department="Physics",
+            email_verified=True,
+        )
+        self.faculty = User.objects.create_user(
+            username="crit_faculty",
+            email="crit_faculty@example.edu",
+            password="SecurePassword123!",
+            role=User.Role.FACULTY,
+            department="Physics",
+            email_verified=True,
+        )
+        self.period = AppraisalPeriod.objects.create(
+            name="AY 2026-27 Criteria",
+            start_date=date(2026, 4, 1),
+            end_date=date(2027, 3, 31),
+            is_active=True,
+        )
+
+    def test_non_admins_cannot_modify_or_publish_criteria(self):
+        for actor in (self.faculty, self.hod):
+            self.client.force_authenticate(actor)
+            self.assertEqual(
+                self.client.post(
+                    "/api/criteria/",
+                    {"category": "PUBLICATION", "points_per_item": "12.00", "max_points": "30.00"},
+                    format="json",
+                ).status_code,
+                403,
+            )
+            self.assertEqual(self.client.post("/api/criteria/apply_to_period/", {}, format="json").status_code, 403)
+
+    def test_invalid_criteria_and_policy_rules_are_rejected_with_clear_errors(self):
+        self.client.force_authenticate(self.admin)
+
+        # Negative points_per_item
+        neg_pts = self.client.post(
+            "/api/criteria/",
+            {"category": "PUBLICATION", "points_per_item": "-5.00"},
+            format="json",
+        )
+        self.assertEqual(neg_pts.status_code, 400)
+        self.assertIn("points_per_item", neg_pts.data)
+
+        # Negative max_points
+        neg_cap = self.client.post(
+            "/api/criteria/",
+            {"category": "PUBLICATION", "points_per_item": "10.00", "max_points": "-1.00"},
+            format="json",
+        )
+        self.assertEqual(neg_cap.status_code, 400)
+        self.assertIn("max_points", neg_cap.data)
+
+        # max_points smaller than points_per_item when enabled
+        cap_lt_pts = self.client.post(
+            "/api/criteria/",
+            {"category": "PUBLICATION", "points_per_item": "15.00", "max_points": "10.00", "is_enabled": True},
+            format="json",
+        )
+        self.assertEqual(cap_lt_pts.status_code, 400)
+        self.assertIn("max_points", cap_lt_pts.data)
+
+        # Invalid category
+        bad_cat = self.client.post(
+            "/api/criteria/",
+            {"category": "INVALID_CAT", "points_per_item": "5.00"},
+            format="json",
+        )
+        self.assertEqual(bad_cat.status_code, 400)
+        self.assertIn("category", bad_cat.data)
+
+        # Policy draft with max_points < points_per_item is also rejected
+        bad_policy = self.client.post(
+            "/api/policies/",
+            {"period": self.period.pk, "version": 1, "rules": {"PUBLICATION": {"points_per_item": 12, "max_points": 6}}},
+            format="json",
+        )
+        self.assertEqual(bad_policy.status_code, 400)
+        self.assertIn("rules", bad_policy.data)
+
+    def test_configured_criteria_caps_verified_basis_and_snapshot_compatibility(self):
+        self.client.force_authenticate(self.admin)
+
+        # Configure university rules: PUBLICATION = 12 pts (max 25), PROJECT = 15 pts (uncapped), SEMINAR = 4 pts (disabled)
+        pub_c = self.client.post(
+            "/api/criteria/",
+            {"category": "PUBLICATION", "points_per_item": "12.00", "max_points": "25.00", "is_enabled": True},
+            format="json",
+        )
+        self.assertEqual(pub_c.status_code, 201)
+        proj_c = self.client.post(
+            "/api/criteria/",
+            {"category": "PROJECT", "points_per_item": "15.00", "max_points": None, "is_enabled": True},
+            format="json",
+        )
+        self.assertEqual(proj_c.status_code, 201)
+        sem_c = self.client.post(
+            "/api/criteria/",
+            {"category": "SEMINAR", "points_per_item": "4.00", "max_points": "20.00", "is_enabled": False},
+            format="json",
+        )
+        self.assertEqual(sem_c.status_code, 201)
+
+        # Create 3 verified publications (3 * 12 = 36 -> capped at 25), 1 pending publication (ignored),
+        # 1 verified project (15), 1 rejected project (ignored), 1 verified seminar (disabled -> 0)
+        for idx in range(3):
+            Activity.objects.create(
+                faculty=self.faculty,
+                category=Activity.Category.PUBLICATION,
+                title=f"Verified Pub {idx + 1}",
+                activity_date=date(2026, 6, 1 + idx),
+                verification_status=Activity.Verification.VERIFIED,
+            )
+        Activity.objects.create(
+            faculty=self.faculty,
+            category=Activity.Category.PUBLICATION,
+            title="Pending Pub",
+            activity_date=date(2026, 6, 10),
+            verification_status=Activity.Verification.PENDING,
+        )
+        Activity.objects.create(
+            faculty=self.faculty,
+            category=Activity.Category.PROJECT,
+            title="Verified Grant",
+            activity_date=date(2026, 7, 1),
+            verification_status=Activity.Verification.VERIFIED,
+        )
+        Activity.objects.create(
+            faculty=self.faculty,
+            category=Activity.Category.PROJECT,
+            title="Rejected Grant",
+            activity_date=date(2026, 7, 5),
+            verification_status=Activity.Verification.REJECTED,
+        )
+        Activity.objects.create(
+            faculty=self.faculty,
+            category=Activity.Category.SEMINAR,
+            title="Verified Seminar",
+            activity_date=date(2026, 8, 1),
+            verification_status=Activity.Verification.VERIFIED,
+        )
+
+        # Before publishing a policy, configured criteria fallback computes 25 + 15 + 0 = 40
+        self.client.force_authenticate(self.faculty)
+        pre_score = self.client.get("/api/score/").data
+        self.assertTrue(pre_score["policy"]["configured"])
+        self.assertEqual(pre_score["total_score"], "40")
+        pub_row = next(r for r in pre_score["breakdown"] if r["category"] == "PUBLICATION")
+        self.assertEqual(pub_row["verified_count"], 3)
+        self.assertEqual(pub_row["points_per_item"], "12")
+        self.assertEqual(pub_row["raw_subtotal"], "36")
+        self.assertEqual(pub_row["max_points"], "25")
+        self.assertTrue(pub_row["is_capped"])
+        self.assertEqual(pub_row["subtotal"], "25")
+        sem_row = next(r for r in pre_score["breakdown"] if r["category"] == "SEMINAR")
+        self.assertFalse(sem_row["is_enabled"])
+        self.assertEqual(sem_row["subtotal"], "0")
+
+        # Admin publishes configured criteria to active period -> mints Policy v1
+        self.client.force_authenticate(self.admin)
+        pub_policy = self.client.post("/api/criteria/apply_to_period/", {}, format="json")
+        self.assertEqual(pub_policy.status_code, 201)
+        self.assertEqual(pub_policy.data["version"], 1)
+        self.assertEqual(pub_policy.data["status"], "APPROVED")
+
+        # Faculty submits appraisal -> snapshot v1 records 40.00 and remains immutable when v2 criteria change
+        self.client.force_authenticate(self.faculty)
+        sub_res = self.client.post("/api/submissions/submit/", {"faculty_statement": "Annual claim"}, format="json")
+        self.assertEqual(sub_res.status_code, 201)
+        sub_id = sub_res.data["id"]
+        self.assertEqual(sub_res.data["total_score"], "40.00")
+        self.assertEqual(sub_res.data["score_snapshot"]["total_score"], "40")
+        self.assertEqual(sub_res.data["score_snapshot"]["version_number"], 1)
+        self.assertEqual(len(sub_res.data["snapshots"]), 1)
+
+        # Admin updates PUBLICATION max_points to 40 and publishes Policy v2; locked submission stays at 40.00
+        self.client.force_authenticate(self.admin)
+        self.assertEqual(
+            self.client.patch(
+                f"/api/criteria/{pub_c.data['id']}/",
+                {"max_points": "40.00"},
+                format="json",
+            ).status_code,
+            200,
+        )
+        v2_policy = self.client.post("/api/criteria/apply_to_period/", {}, format="json")
+        self.assertEqual(v2_policy.status_code, 201)
+        self.assertEqual(v2_policy.data["version"], 2)
+
+        locked_sub = AppraisalSubmission.objects.get(pk=sub_id)
+        self.assertEqual(str(locked_sub.total_score), "40.00")
+        self.assertEqual(locked_sub.score_snapshot["total_score"], "40")
+
+        # Live indicative score reflects v2 (36 + 15 = 51)
+        self.client.force_authenticate(self.faculty)
+        live_score = self.client.get("/api/score/").data
+        self.assertEqual(live_score["total_score"], "51")
+        self.assertEqual(live_score["policy"]["version"], 2)
+
+
+class InstitutionalAnalyticsAndExportTests(APITestCase):
+    """Tests university/department analytics accuracy, HOD department scoping, CSV export, and consolidated PDF."""
+
+    def setUp(self):
+        self.admin = User.objects.create_user(
+            username="rep_admin",
+            email="rep_admin@example.edu",
+            password="SecurePassword123!",
+            role=User.Role.ADMIN,
+            department="Administration",
+            email_verified=True,
+        )
+        self.hod_physics = User.objects.create_user(
+            username="rep_hod_phy",
+            email="rep_hod_phy@example.edu",
+            password="SecurePassword123!",
+            role=User.Role.HOD,
+            department="Physics",
+            email_verified=True,
+        )
+        self.fac_phy_1 = User.objects.create_user(
+            username="rep_phy_1",
+            email="rep_phy_1@example.edu",
+            password="SecurePassword123!",
+            role=User.Role.FACULTY,
+            first_name="Anita",
+            last_name="Rao",
+            employee_code="PHY01",
+            department="Physics",
+            email_verified=True,
+        )
+        self.fac_phy_2 = User.objects.create_user(
+            username="rep_phy_2",
+            email="rep_phy_2@example.edu",
+            password="SecurePassword123!",
+            role=User.Role.FACULTY,
+            first_name="Vikram",
+            last_name="Sen",
+            employee_code="PHY02",
+            department="Physics",
+            email_verified=True,
+        )
+        self.fac_phy_unsub = User.objects.create_user(
+            username="rep_phy_3",
+            email="rep_phy_3@example.edu",
+            password="SecurePassword123!",
+            role=User.Role.FACULTY,
+            employee_code="PHY03",
+            department="Physics",
+            email_verified=True,
+        )
+        self.fac_chem_1 = User.objects.create_user(
+            username="rep_chem_1",
+            email="rep_chem_1@example.edu",
+            password="SecurePassword123!",
+            role=User.Role.FACULTY,
+            first_name="Neha",
+            last_name="Verma",
+            employee_code="CHM01",
+            department="Chemistry",
+            email_verified=True,
+        )
+        self.fac_chem_2 = User.objects.create_user(
+            username="rep_chem_2",
+            email="rep_chem_2@example.edu",
+            password="SecurePassword123!",
+            role=User.Role.FACULTY,
+            first_name="Karan",
+            last_name="Patel",
+            employee_code="CHM02",
+            department="Chemistry",
+            email_verified=True,
+        )
+        self.period = AppraisalPeriod.objects.create(
+            name="AY 2026-27 Reports",
+            start_date=date(2026, 4, 1),
+            end_date=date(2027, 3, 31),
+            is_active=True,
+        )
+        rules = {cat: {"points_per_item": 5} for cat, _ in Activity.Category.choices}
+        rules["PUBLICATION"] = {"points_per_item": 10, "max_points": 25}
+        rules["PROJECT"] = {"points_per_item": 15}
+        self.policy = AppraisalPolicy.objects.create(
+            period=self.period,
+            version=1,
+            rules=rules,
+            status=AppraisalPolicy.Status.APPROVED,
+            approved_by=self.admin,
+            approved_at=timezone.now(),
+        )
+
+        # fac_phy_1: 3 verified publications (capped at 25) + 1 verified project (15) = 40 -> APPROVED
+        for idx in range(3):
+            Activity.objects.create(
+                faculty=self.fac_phy_1,
+                category="PUBLICATION",
+                title=f"Phy Pub {idx + 1}",
+                activity_date=date(2026, 5, 1 + idx),
+                verification_status="VERIFIED",
+            )
+        Activity.objects.create(
+            faculty=self.fac_phy_1,
+            category="PROJECT",
+            title="Phy Project",
+            activity_date=date(2026, 6, 1),
+            verification_status="VERIFIED",
+        )
+        self.client.force_authenticate(self.fac_phy_1)
+        sub_phy_1 = self.client.post("/api/submissions/submit/", {"faculty_statement": "Anita summary"}, format="json").data["id"]
+
+        # fac_phy_2: 1 verified publication (10) -> REVISION
+        Activity.objects.create(
+            faculty=self.fac_phy_2,
+            category="PUBLICATION",
+            title="Vikram Pub",
+            activity_date=date(2026, 5, 20),
+            verification_status="VERIFIED",
+        )
+        self.client.force_authenticate(self.fac_phy_2)
+        sub_phy_2 = self.client.post("/api/submissions/submit/", {"faculty_statement": "Vikram summary"}, format="json").data["id"]
+
+        # fac_chem_1: 1 verified project (15) -> REJECTED
+        Activity.objects.create(
+            faculty=self.fac_chem_1,
+            category="PROJECT",
+            title="Chem Project",
+            activity_date=date(2026, 7, 1),
+            verification_status="VERIFIED",
+        )
+        self.client.force_authenticate(self.fac_chem_1)
+        sub_chem_1 = self.client.post("/api/submissions/submit/", {"faculty_statement": "Neha summary"}, format="json").data["id"]
+
+        # fac_chem_2: 0 verified -> SUBMITTED (pending)
+        self.client.force_authenticate(self.fac_chem_2)
+        self.client.post("/api/submissions/submit/", {"faculty_statement": "Karan summary"}, format="json")
+
+        # Admin records review decisions (including a formula-like comment for CSV injection sanitization test)
+        self.client.force_authenticate(self.admin)
+        self.client.post(f"/api/submissions/{sub_phy_1}/review/", {"decision": "APPROVED", "comments": "Excellent work."}, format="json")
+        self.client.post(f"/api/submissions/{sub_phy_2}/review/", {"decision": "REVISION", "comments": "=SUM(1,2) Attach proof"}, format="json")
+        self.client.post(f"/api/submissions/{sub_chem_1}/review/", {"decision": "REJECTED", "comments": "Incomplete claim."}, format="json")
+
+    def test_faculty_and_unauthenticated_cannot_access_exports_or_university_stats(self):
+        self.client.logout()
+        self.assertEqual(self.client.get("/api/submissions/export_csv/").status_code, 401)
+        self.assertEqual(self.client.get("/api/submissions/consolidated_pdf/").status_code, 401)
+
+        self.client.force_authenticate(self.fac_phy_1)
+        self.assertEqual(self.client.get("/api/submissions/export_csv/").status_code, 403)
+        self.assertEqual(self.client.get("/api/submissions/consolidated_pdf/").status_code, 403)
+        dash = self.client.get("/api/dashboard/").data
+        self.assertNotIn("department_stats", dash)
+
+    def test_admin_university_analytics_department_breakdown_and_filtered_exports(self):
+        self.client.force_authenticate(self.admin)
+        res = self.client.get("/api/dashboard/")
+        self.assertEqual(res.status_code, 200)
+        d = res.data
+        self.assertEqual(d["scope"], "university")
+        self.assertEqual(d["faculty_count"], 5)
+        self.assertEqual(d["submission_count"], 4)
+        self.assertEqual(d["submitted_count"], 1)
+        self.assertEqual(d["revision_count"], 1)
+        self.assertEqual(d["pending_count"], 2)  # 1 SUBMITTED + 1 REVISION
+        self.assertEqual(d["approved_count"], 1)
+        self.assertEqual(d["rejected_count"], 1)
+        # Total score across 4 submissions = 40 + 10 + 15 + 0 = 65; average = 16.25
+        self.assertEqual(d["score_summary"]["total_score"], "65")
+        self.assertEqual(d["score_summary"]["average_score"], "16.25")
+
+        by_dept = {row["department"]: row for row in d["department_stats"]}
+        self.assertEqual(set(by_dept.keys()), {"Chemistry", "Physics"})
+        self.assertEqual(by_dept["Physics"]["faculty_count"], 3)
+        self.assertEqual(by_dept["Physics"]["submission_count"], 2)
+        self.assertEqual(by_dept["Physics"]["approved_count"], 1)
+        self.assertEqual(by_dept["Physics"]["revision_count"], 1)
+        self.assertEqual(by_dept["Physics"]["average_score"], "25")
+        self.assertEqual(by_dept["Chemistry"]["rejected_count"], 1)
+        self.assertEqual(by_dept["Chemistry"]["pending_count"], 1)
+
+        by_cat = {row["category"]: row for row in d["category_breakdown"]}
+        # PUBLICATION: 25 (capped on Anita) + 10 (Vikram) = 35; PROJECT: 15 + 15 = 30
+        self.assertEqual(by_cat["PUBLICATION"]["total_points"], "35")
+        self.assertEqual(by_cat["PROJECT"]["total_points"], "30")
+
+        # Filtered CSV export for status=APPROVED
+        csv_res = self.client.get("/api/submissions/export_csv/", {"status": "APPROVED"})
+        self.assertEqual(csv_res.status_code, 200)
+        self.assertIn("text/csv", csv_res["Content-Type"])
+        csv_text = csv_res.content.decode("utf-8")
+        self.assertIn("PHY01", csv_text)
+        self.assertNotIn("CHM01", csv_text)
+
+        # Consolidated PDF report
+        pdf_res = self.client.get("/api/submissions/consolidated_pdf/", {"department": "Physics"})
+        self.assertEqual(pdf_res.status_code, 200)
+        self.assertEqual(pdf_res["Content-Type"], "application/pdf")
+        self.assertTrue(pdf_res.content.startswith(b"%PDF-"))
+
+    def test_hod_is_restricted_to_own_department_in_analytics_and_exports(self):
+        self.client.force_authenticate(self.hod_physics)
+
+        res = self.client.get("/api/dashboard/")
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.data["scope"], "department")
+        self.assertEqual(res.data["scope_department"], "Physics")
+        self.assertEqual(res.data["faculty_count"], 3)
+        self.assertEqual(res.data["submission_count"], 2)
+        self.assertEqual([r["department"] for r in res.data["department_stats"]], ["Physics"])
+
+        # Cross-department requests are forbidden for HOD
+        self.assertEqual(self.client.get("/api/dashboard/", {"department": "Chemistry"}).status_code, 403)
+        self.assertEqual(self.client.get("/api/submissions/export_csv/", {"department": "Chemistry"}).status_code, 403)
+        self.assertEqual(self.client.get("/api/submissions/consolidated_pdf/", {"department": "Chemistry"}).status_code, 403)
+
+        # Own-department CSV export excludes Chemistry and neutralizes spreadsheet formula injection
+        csv_res = self.client.get("/api/submissions/export_csv/")
+        self.assertEqual(csv_res.status_code, 200)
+        csv_body = csv_res.content.decode("utf-8")
+        self.assertIn("PHY01", csv_body)
+        self.assertIn("PHY02", csv_body)
+        self.assertNotIn("CHM01", csv_body)
+        self.assertIn("'=SUM(1,2) Attach proof", csv_body)
+
+        # Own-department consolidated PDF succeeds
+        pdf_res = self.client.get("/api/submissions/consolidated_pdf/")
+        self.assertEqual(pdf_res.status_code, 200)
+        self.assertTrue(pdf_res.content.startswith(b"%PDF-"))

@@ -178,6 +178,7 @@ function App() {
     { to:'/', label:'Overview', icon:LayoutDashboard },
     { to:'/activities', label:'Department activities', icon:BookOpen },
     { to:'/reviews', label:'Appraisal reviews', icon:ShieldCheck },
+    { to:'/reports', label:'Reports & analytics', icon:ChartNoAxesCombined },
     { to:'/notifications', label:'Notifications', icon:Bell },
     { to:'/administration', label:'Administration', icon:Settings },
     { to:'/criteria', label:'Criteria', icon:FileText },
@@ -185,6 +186,7 @@ function App() {
     { to:'/', label:'Overview', icon:LayoutDashboard },
     { to:'/activities', label:'Department activities', icon:BookOpen },
     { to:'/reviews', label:'Appraisal reviews', icon:ShieldCheck },
+    { to:'/reports', label:'Reports & analytics', icon:ChartNoAxesCombined },
     { to:'/notifications', label:'Notifications', icon:Bell },
   ]
   links.push({ to:'/profile', label:'My profile', icon:UserRound })
@@ -202,6 +204,7 @@ function App() {
         <Route path="/research" element={<Research user={user}/>} />
         <Route path="/appraisal" element={<Appraisal user={user} onNotificationsChanged={notifyWorkflowUpdated}/>} />
         <Route path="/reviews" element={isReviewer ? <Reviews user={user} onNotificationsChanged={notifyWorkflowUpdated}/> : <Navigate to="/" replace />} />
+        <Route path="/reports" element={isReviewer ? <ReportsAnalytics user={user}/> : <Navigate to="/" replace />} />
         <Route path="/notifications" element={<NotificationsPage syncVersion={notifVersion} unreadTotal={unreadCount} onSyncParent={refreshNotifications} />} />
         <Route path="/profile" element={<Profile user={user} onUpdated={setUser} />} />
         <Route path="/administration" element={user.role === 'ADMIN' || user.is_superuser ? <AdminDashboard currentUser={user} /> : <Navigate to="/" replace />} />
@@ -342,7 +345,7 @@ function Dashboard({user,notifications=[],unreadCount=0,notifBusy='',onMarkRead,
  const faculty=user.role==='FACULTY'
  const handleMarkRead=async id=>{setNotifError('');try{await onMarkRead?.(id)}catch{setNotifError('Could not update this notification.')}}
  const handleMarkAll=async()=>{setNotifError('');try{await onMarkAllRead?.()}catch{setNotifError('Could not mark notifications as read.')}}
- return <><div className="welcome-banner"><div><span className="eyebrow light-text">YOUR ACADEMIC WORKSPACE</span><h2>Good to see you, {user.first_name || user.username}.</h2><p>{faculty?'Keep your academic contributions current and your appraisal ready.':'Review faculty contributions and keep the appraisal process moving.'}</p></div><div className="banner-art"><GraduationCap size={62}/></div></div>{error&&<div className="alert error">{error}</div>}{!data?<div className="loading-card">Loading dashboard…</div>:<><div className="stats-grid">{faculty?<><StatCard label="Activities recorded" value={data.activity_count} caption={`${data.verified_activities} verified`} icon={ActivityIcon}/><StatCard label="Publications" value={data.publication_count} caption="Research records" icon={BookOpen} tone="purple"/><StatCard label="Projects" value={data.project_count} caption="Academic projects" icon={BriefcaseBusiness} tone="orange"/><StatCard label="Indicative score" value={moneyOrScore(data.score?.total_score)} caption="Verified contributions only" icon={ChartNoAxesCombined} tone="green"/></>:<><StatCard label="Faculty members" value={data.faculty_count} caption="In your access scope" icon={GraduationCap}/><StatCard label="Submissions" value={data.submission_count} caption="Total appraisal records" icon={ClipboardList} tone="purple"/><StatCard label="Pending review" value={data.pending_count} caption="Awaiting a final decision" icon={ActivityIcon} tone="orange"/><StatCard label="Unread notifications" value={unreadCount} caption="Action items" icon={Bell} tone="green"/></>}</div><div className="content-grid"><section className="panel"><div className="panel-heading"><div><h3>{faculty?'Appraisal snapshot':'Review workflow'}</h3><p>{faculty?'A quick look at your current appraisal status.':'Submission status across your department or university.'}</p></div><ClipboardList size={20}/></div>{faculty?<><div className="status-row"><span>Latest submission</span><StatusBadge status={data.latest_submission?.status}/></div><div className="status-row"><span>Appraisal score</span><b>{moneyOrScore(data.score?.total_score)} points</b></div><div className="status-row"><span>Activities awaiting verification</span><b>{Math.max(0, data.activity_count-data.verified_activities)}</b></div>{data.latest_submission?.reviews?.length>0&&<div className="dashboard-feedback-box"><div className="dashboard-feedback-meta"><b>Latest decision: {data.latest_submission.reviews[0].reviewer_name||'Reviewer'}</b><span>{fmtDateTime(data.latest_submission.reviews[0].created_at)}</span></div><p>{data.latest_submission.reviews[0].comments||'No written comment recorded.'}</p></div>}<Link className="text-link" to="/appraisal">Open my appraisal & review history <ChevronRight size={15}/></Link></>:<><div className="status-row"><span>All submissions</span><b>{data.submission_count}</b></div><div className="status-row"><span>Pending / in progress</span><b>{data.pending_count}</b></div><div className="status-row"><span>Approved</span><b>{data.approved_count}</b></div><Link className="text-link" to="/reviews">Open appraisal reviews <ChevronRight size={15}/></Link></>}</section><section className="panel info-panel"><div className="info-icon"><ShieldCheck size={22}/></div><h3>{faculty?'Keep your evidence up to date':'Evidence-led evaluation'}</h3><p>{faculty?'Attach a certificate, DOI or supporting document to each activity. Reviewers can only include verified activities in your appraisal score.':'Verify the evidence attached to faculty activity records before finalizing an appraisal decision.'}</p><Link to={faculty?'/activities':'/reviews'} className="secondary-btn">{faculty?'Manage activities':'Review submissions'} <ChevronRight size={16}/></Link></section></div><section className="panel dashboard-notifications"><div className="panel-heading"><div><h3>Recent notifications {unreadCount>0&&<span className="status-badge info" style={{marginLeft:'8px'}}>{unreadCount} unread</span>}</h3><p>Latest appraisal updates, verification decisions and review alerts for your account.</p></div><div className="inline-actions">{unreadCount>0&&<button type="button" className="secondary-btn" onClick={handleMarkAll} disabled={Boolean(notifBusy)}>{notifBusy==='all'?'Updating…':'Mark all read'}</button>}<Link to="/notifications" className="secondary-btn">Notification center <ChevronRight size={15}/></Link></div></div>{notifError&&<div className="alert error" role="alert">{notifError}</div>}{notifications.length===0?<p className="muted">No notifications yet. Workflow updates will appear here automatically.</p>:<div className="notifications-list">{notifications.slice(0,3).map(n=><NotificationCard key={n.id} item={n} busy={notifBusy} onMarkRead={handleMarkRead} compact/>)}</div>}</section></>}</>
+ return <><div className="welcome-banner"><div><span className="eyebrow light-text">YOUR ACADEMIC WORKSPACE</span><h2>Good to see you, {user.first_name || user.username}.</h2><p>{faculty?'Keep your academic contributions current and your appraisal ready.':'Review faculty contributions and keep the appraisal process moving.'}</p></div><div className="banner-art"><GraduationCap size={62}/></div></div>{error&&<div className="alert error">{error}</div>}{!data?<div className="loading-card">Loading dashboard…</div>:<><div className="stats-grid">{faculty?<><StatCard label="Activities recorded" value={data.activity_count} caption={`${data.verified_activities} verified`} icon={ActivityIcon}/><StatCard label="Publications" value={data.publication_count} caption="Research records" icon={BookOpen} tone="purple"/><StatCard label="Projects" value={data.project_count} caption="Academic projects" icon={BriefcaseBusiness} tone="orange"/><StatCard label="Indicative score" value={moneyOrScore(data.score?.total_score)} caption="Verified contributions only" icon={ChartNoAxesCombined} tone="green"/></>:<><StatCard label="Faculty members" value={data.faculty_count} caption="In your access scope" icon={GraduationCap}/><StatCard label="Submissions" value={data.submission_count} caption="Total appraisal records" icon={ClipboardList} tone="purple"/><StatCard label="Pending review" value={data.pending_count} caption="Awaiting a final decision" icon={ActivityIcon} tone="orange"/><StatCard label="Unread notifications" value={unreadCount} caption="Action items" icon={Bell} tone="green"/></>}</div><div className="content-grid"><section className="panel"><div className="panel-heading"><div><h3>{faculty?'Appraisal snapshot':'Review workflow'}</h3><p>{faculty?'A quick look at your current appraisal status.':'Submission status across your department or university.'}</p></div><ClipboardList size={20}/></div>{faculty?<><div className="status-row"><span>Latest submission</span><StatusBadge status={data.latest_submission?.status}/></div><div className="status-row"><span>Appraisal score</span><b>{moneyOrScore(data.score?.total_score)} points</b></div><div className="status-row"><span>Activities awaiting verification</span><b>{Math.max(0, data.activity_count-data.verified_activities)}</b></div>{data.latest_submission?.reviews?.length>0&&<div className="dashboard-feedback-box"><div className="dashboard-feedback-meta"><b>Latest decision: {data.latest_submission.reviews[0].reviewer_name||'Reviewer'}</b><span>{fmtDateTime(data.latest_submission.reviews[0].created_at)}</span></div><p>{data.latest_submission.reviews[0].comments||'No written comment recorded.'}</p></div>}<Link className="text-link" to="/appraisal">Open my appraisal & review history <ChevronRight size={15}/></Link></>:<><div className="status-row"><span>All submissions</span><b>{data.submission_count}</b></div><div className="status-row"><span>Pending / in progress</span><b>{data.pending_count}</b></div><div className="status-row"><span>Revision requested</span><b>{data.revision_count ?? 0}</b></div><div className="status-row"><span>Approved / Rejected</span><b>{data.approved_count} / {data.rejected_count ?? 0}</b></div><div className="inline-actions" style={{gap:'14px'}}><Link className="text-link" to="/reviews">Open appraisal reviews <ChevronRight size={15}/></Link><Link className="text-link" to="/reports">Open reports & analytics <ChevronRight size={15}/></Link></div></>}</section><section className="panel info-panel"><div className="info-icon"><ShieldCheck size={22}/></div><h3>{faculty?'Keep your evidence up to date':'Evidence-led evaluation'}</h3><p>{faculty?'Attach a certificate, DOI or supporting document to each activity. Reviewers can only include verified activities in your appraisal score.':'Verify the evidence attached to faculty activity records before finalizing an appraisal decision.'}</p><Link to={faculty?'/activities':'/reviews'} className="secondary-btn">{faculty?'Manage activities':'Review submissions'} <ChevronRight size={16}/></Link></section></div><section className="panel dashboard-notifications"><div className="panel-heading"><div><h3>Recent notifications {unreadCount>0&&<span className="status-badge info" style={{marginLeft:'8px'}}>{unreadCount} unread</span>}</h3><p>Latest appraisal updates, verification decisions and review alerts for your account.</p></div><div className="inline-actions">{unreadCount>0&&<button type="button" className="secondary-btn" onClick={handleMarkAll} disabled={Boolean(notifBusy)}>{notifBusy==='all'?'Updating…':'Mark all read'}</button>}<Link to="/notifications" className="secondary-btn">Notification center <ChevronRight size={15}/></Link></div></div>{notifError&&<div className="alert error" role="alert">{notifError}</div>}{notifications.length===0?<p className="muted">No notifications yet. Workflow updates will appear here automatically.</p>:<div className="notifications-list">{notifications.slice(0,3).map(n=><NotificationCard key={n.id} item={n} busy={notifBusy} onMarkRead={handleMarkRead} compact/>)}</div>}</section></>}</>
 }
 
 function NotificationsPage({syncVersion=0,unreadTotal=0,onSyncParent}){
@@ -655,11 +658,74 @@ function CriteriaManagement(){
   const [policies,setPolicies]=useState([]);const [periods,setPeriods]=useState([]);const [selected,setSelected]=useState(null);const [rulesText,setRulesText]=useState('{}');const [busy,setBusy]=useState(false);const [message,setMessage]=useState('');const [error,setError]=useState('')
   const load=async()=>{setError('');try{const [policyResponse,periodResponse]=await Promise.all([api.get('policies/'),api.get('periods/')]);const policyItems=policyResponse.data.results||policyResponse.data||[];setPolicies(policyItems);setPeriods(periodResponse.data.results||periodResponse.data||[])}catch{setError('Unable to load appraisal policies.')}}
   useEffect(()=>{load()},[])
+  const parsedRules=(()=>{try{const obj=JSON.parse(rulesText);return obj&&typeof obj==='object'&&!Array.isArray(obj)?obj:null}catch{return null}})()
+  const updateCategoryRule=(cat,field,rawVal)=>{
+    const base=parsedRules?{...parsedRules}:{}
+    const existing=base[cat]&&typeof base[cat]==='object'?{...base[cat]}:{points_per_item:0,max_points:null}
+    if(field==='points_per_item'){
+      existing.points_per_item=rawVal===''?0:Number(rawVal)
+    }else if(field==='max_points'){
+      existing.max_points=rawVal===''?null:Number(rawVal)
+    }else if(field==='is_enabled'){
+      existing.is_enabled=Boolean(rawVal)
+    }
+    base[cat]=existing
+    setRulesText(JSON.stringify(base,null,2))
+  }
+  const loadFromCriteria=async()=>{
+    setError('');setMessage('')
+    try{
+      const {data}=await api.get('criteria/')
+      const list=data.results||data||[]
+      const byCat=Object.fromEntries(list.map(item=>[item.category,item]))
+      const next={}
+      categories.forEach(([cat])=>{
+        const c=byCat[cat]
+        next[cat]=c&&c.is_enabled!==false
+          ?{points_per_item:Number(c.points_per_item||0),max_points:c.max_points!=null&&c.max_points!==''?Number(c.max_points):null,is_enabled:true}
+          :{points_per_item:0,max_points:null,is_enabled:c?false:true}
+      })
+      setRulesText(JSON.stringify(next,null,2))
+      setMessage('Loaded university criteria into draft. Review and click Save draft.')
+    }catch(e){
+      setError(apiErrorMessage(e,'Could not load configured criteria.'))
+    }
+  }
   const createDraft=async()=>{const period=periods.find(item=>item.is_active);if(!period){setError('Create or activate an appraisal period before drafting its policy.');return}const version=Math.max(0,...policies.filter(item=>item.period===period.id).map(item=>item.version))+1;setBusy(true);setError('');try{const {data}=await api.post('policies/',{period:period.id,version,rules:{}});setSelected(data);setRulesText(JSON.stringify(data.rules,null,2));setMessage('Draft created. Add policy rules and save before approval.');await load()}catch(e){setError(apiErrorMessage(e,'Unable to create policy draft.'))}finally{setBusy(false)}}
-  const saveDraft=async()=>{if(!selected||selected.status!=='DRAFT')return;setBusy(true);setError('');try{const rules=JSON.parse(rulesText);const {data}=await api.patch(`policies/${selected.id}/`,{rules});setSelected(data);setMessage('Draft saved. Approval makes this policy immutable.');await load()}catch(e){setError(apiErrorMessage(e,'Rules must be valid JSON with non-negative points_per_item and optional max_points.'))}finally{setBusy(false)}}
+  const saveDraft=async()=>{
+    if(!selected||selected.status!=='DRAFT')return
+    setBusy(true);setError('');setMessage('')
+    try{
+      const rules=JSON.parse(rulesText)
+      for(const [cat,rule] of Object.entries(rules||{})){
+        const pts=Number(rule?.points_per_item)
+        const cap=rule?.max_points
+        if(Number.isNaN(pts)||pts<0){
+          setError(`${cat}: Points per item must be zero or greater.`)
+          setBusy(false)
+          return
+        }
+        if(cap!==null&&cap!==undefined&&(Number.isNaN(Number(cap))||Number(cap)<0)){
+          setError(`${cat}: Maximum category score must be zero or greater, or blank for no limit.`)
+          setBusy(false)
+          return
+        }
+        if(rule?.is_enabled!==false&&cap!==null&&cap!==undefined&&pts>0&&Number(cap)<pts){
+          setError(`${cat}: Maximum category score cannot be less than points per item.`)
+          setBusy(false)
+          return
+        }
+      }
+      const {data}=await api.patch(`policies/${selected.id}/`,{rules})
+      setSelected(data);setRulesText(JSON.stringify(data.rules,null,2));setMessage('Draft saved. Approval makes this policy immutable.');await load()
+    }catch(e){
+      setError(apiErrorMessage(e,'Rules must be valid JSON with non-negative points_per_item and optional max_points.'))
+    }finally{setBusy(false)}
+  }
   const approve=async()=>{if(!selected)return;setBusy(true);setError('');try{const {data}=await api.post(`policies/${selected.id}/approve/`);setSelected(data);setMessage('Policy approved and locked for this appraisal version.');await load()}catch(e){setError(apiErrorMessage(e,'Unable to approve policy.'))}finally{setBusy(false)}}
-  const openPolicy=policy=>{setSelected(policy);setRulesText(JSON.stringify(policy.rules,null,2));setMessage('')}
-  return <><PageIntro title="Appraisal policies" description="Create period-specific scoring drafts. Approved versions are immutable and recorded with each submission." action={<button className="primary-btn" onClick={createDraft} disabled={busy}><Plus size={16}/> New policy draft</button>} />{message&&<div className="alert success">{message}</div>}{error&&<div className="alert error" role="alert">{error}</div>}<div className="panel table-panel"><div className="table-toolbar"><div><h3>Policy versions</h3><p>Only approved policies contribute to appraisal scores.</p></div></div>{policies.length===0?<EmptyState title="No policies configured" description="Create and approve a scoring policy before faculty submit an appraisal."/>:<div className="table-wrap"><table><thead><tr><th>Period</th><th>Version</th><th>Status</th><th>Approved by</th><th>Action</th></tr></thead><tbody>{policies.map(policy=><tr key={policy.id}><td>{periods.find(item=>item.id===policy.period)?.name||`Period ${policy.period}`}</td><td>{policy.version}</td><td><StatusBadge status={policy.status}/></td><td>{policy.approved_by||'—'}</td><td><button className="secondary-btn" onClick={()=>openPolicy(policy)}>View / edit</button></td></tr>)}</tbody></table></div>}</div>{selected&&<div className="panel activity-form policy-editor"><div className="panel-heading"><div><h3>Period {selected.period} · Version {selected.version} · {selected.status}</h3><p>Rules are keyed by activity category; specify points_per_item and optionally max_points.</p></div></div><label>Policy rules (JSON)<textarea value={rulesText} onChange={e=>setRulesText(e.target.value)} rows="14" readOnly={selected.status!=='DRAFT'} spellCheck="false"/></label><div className="form-actions"><button className="secondary-btn" onClick={()=>setSelected(null)}>Close</button>{selected.status==='DRAFT'&&<><button className="secondary-btn" onClick={saveDraft} disabled={busy}>{busy?'Saving…':'Save draft'}</button><button className="primary-btn" onClick={approve} disabled={busy}>{busy?'Approving…':'Approve & lock'}</button></>}</div></div>}</>
+  const openPolicy=policy=>{setSelected(policy);setRulesText(JSON.stringify(policy.rules,null,2));setMessage('');setError('')}
+  const isDraft=selected?.status==='DRAFT'
+  return <><PageIntro title="Appraisal policies" description="Create period-specific scoring drafts according to university-approved rules. Approved versions are immutable and recorded with each submission." action={<div className="inline-actions"><Link to="/administration" className="secondary-btn">Configure default criteria</Link><button className="primary-btn" onClick={createDraft} disabled={busy}><Plus size={16}/> New policy draft</button></div>} />{message&&<div className="alert success">{message}</div>}{error&&<div className="alert error" role="alert">{error}</div>}<div className="panel table-panel"><div className="table-toolbar"><div><h3>Policy versions</h3><p>Only approved policies contribute to appraisal scores.</p></div></div>{policies.length===0?<EmptyState title="No policies configured" description="Create and approve a scoring policy before faculty submit an appraisal."/>:<div className="table-wrap"><table><thead><tr><th>Period</th><th>Version</th><th>Status</th><th>Approved by</th><th>Action</th></tr></thead><tbody>{policies.map(policy=><tr key={policy.id}><td>{periods.find(item=>item.id===policy.period)?.name||`Period ${policy.period}`}</td><td>{policy.version}</td><td><StatusBadge status={policy.status}/></td><td>{policy.approved_by||'—'}</td><td><button className="secondary-btn" onClick={()=>openPolicy(policy)}>View / edit</button></td></tr>)}</tbody></table></div>}</div>{selected&&<div className="panel activity-form policy-editor"><div className="panel-heading"><div><h3>{periods.find(p=>p.id===selected.period)?.name||`Period ${selected.period}`} · Version {selected.version} · {selected.status}</h3><p>Configure points per verified activity and optional category maximum caps according to university-approved rules.</p></div>{isDraft&&<button type="button" className="secondary-btn" onClick={loadFromCriteria} disabled={busy}>Load university criteria</button>}</div>{parsedRules&&<div className="table-wrap" style={{marginBottom:'14px'}}><table><thead><tr><th>Activity category</th><th>Enabled</th><th>Points per verified item</th><th>Max category score (optional)</th></tr></thead><tbody>{categories.map(([cat,label])=>{const r=parsedRules[cat]||{};const enabled=r.is_enabled!==false;return <tr key={cat}><td><b>{label}</b><small>{cat}</small></td><td><input type="checkbox" style={{width:'auto'}} aria-label={`Enable ${label}`} checked={enabled} disabled={!isDraft} onChange={e=>updateCategoryRule(cat,'is_enabled',e.target.checked)}/></td><td><input type="number" min="0" step="0.01" aria-label={`Points for ${label}`} value={r.points_per_item??''} placeholder="0" readOnly={!isDraft} onChange={e=>updateCategoryRule(cat,'points_per_item',e.target.value)}/></td><td><input type="number" min="0" step="0.01" aria-label={`Max score for ${label}`} value={r.max_points??''} placeholder="No cap" readOnly={!isDraft} onChange={e=>updateCategoryRule(cat,'max_points',e.target.value)}/></td></tr>})}</tbody></table></div>}<label>Policy rules (JSON)<textarea value={rulesText} onChange={e=>setRulesText(e.target.value)} rows="10" readOnly={!isDraft} spellCheck="false"/></label><div className="form-actions"><button className="secondary-btn" type="button" onClick={()=>setSelected(null)}>Close</button>{isDraft&&<><button className="secondary-btn" type="button" onClick={saveDraft} disabled={busy}>{busy?'Saving…':'Save draft'}</button><button className="primary-btn" type="button" onClick={approve} disabled={busy}>{busy?'Approving…':'Approve & lock'}</button></>}</div></div>}</>
 }
 
 function Activities({user,onNotificationsChanged}){
@@ -1228,7 +1294,7 @@ function Appraisal({user,onNotificationsChanged}){
   }
  }
  const download=async id=>{try{const r=await api.get(`submissions/${id}/pdf/`,{responseType:'blob'});const url=URL.createObjectURL(r.data);const a=document.createElement('a');a.href=url;a.download=`faculty-appraisal-${id}.pdf`;a.click();if(typeof URL.revokeObjectURL==='function')URL.revokeObjectURL(url)}catch{setError('Could not download report.')}}
- return <><PageIntro title="My appraisal" description="Review your verified activity score, submit your annual appraisal and track review decisions."/>{error&&<div className="alert error">{error}</div>}{success&&<div className="alert success">{success}</div>}<div className="appraisal-summary"><div className="score-card"><span className="eyebrow light-text">CURRENT INDICATIVE SCORE</span><strong>{score?.policy?.configured?moneyOrScore(score.total_score):'—'}</strong><span>Points from verified activities</span><div className="score-foot">Final evaluation is subject to your institution's approved policy.</div></div><div className="panel score-breakdown"><div className="panel-heading"><div><h3>Score breakdown</h3><p>Only verified records are included.</p></div><ChartNoAxesCombined size={20}/></div>{score?.breakdown?.map(row=><div className="breakdown-row" key={row.category}><span>{row.label} <small>({row.verified_count} × {row.points_per_item})</small></span><b>{moneyOrScore(row.subtotal)}</b></div>)}</div></div>{score?.note&&<div className={`alert ${score.policy?.configured?'success':'error'} score-note`} role="status">{score.note}</div>}{isRevision&&<div className="alert warn revision-instructions-box" role="alert"><AlertCircle size={18}/><div><b>Revision requested — action required</b>{latestActiveReview&&<p className="revision-feedback-quote"><b>{latestActiveReview.reviewer_name||'Reviewer'}</b> ({fmtDateTime(latestActiveReview.created_at)}): "{latestActiveReview.comments}"</p>}<ol className="revision-steps"><li>Open <Link to="/activities"><b>My activities</b></Link> to add, edit, or upload supporting evidence for activities in <b>{activePeriod?.name||'this appraisal period'}</b>.</li><li>Summarize your updates below and click <b>Resubmit appraisal for review</b> to re-lock and send your revised submission to your reviewer.</li></ol><Link to="/activities" className="secondary-btn" style={{marginTop:'8px'}}>Update my activities <ChevronRight size={14}/></Link></div></div>}{isLockedSubmission&&<div className="alert info" role="status"><Lock size={16}/><span>Your appraisal is currently <b>{activeSubmission.status.replace('_',' ').toLowerCase()}</b> and locked. Activities cannot be modified unless your reviewer requests a revision.</span></div>}{user.role==='FACULTY'&&(!activeSubmission||isRevision)&&<div className="panel submit-panel"><div><h3>{isRevision?'Resubmit revised appraisal':'Submit appraisal'}</h3><p>{isRevision?'Ensure your revised activities and supporting documents are accurate before resubmitting. Resubmitting will re-lock activities.':'Check that activities and supporting evidence are complete before submitting.'}</p><div className="period-info">Active appraisal period: <b>{activePeriod?.name||'No active period configured'}</b></div></div><label>Faculty statement / summary<textarea rows="3" value={statement} onChange={e=>setStatement(e.target.value)} placeholder="Summarize your key contributions or revisions made…"/></label><button className="primary-btn" onClick={submit} disabled={busy||!periods.some(p=>p.is_active)||!score?.policy?.configured}>{busy?'Submitting…':(isRevision?'Resubmit appraisal for review':'Submit for review')} <ChevronRight size={16}/></button></div>}{focusedSubmission&&<AppraisalDecisionHistory submission={focusedSubmission}/>}<div className="panel table-panel"><div className="table-toolbar"><div><h3>Submission history</h3><p>Track your submitted appraisal reports and open decision history for any period.</p></div></div>{subs.length===0?<EmptyState title="No submissions yet" description="Your submitted appraisal forms will appear here."/>:<div className="table-wrap"><table><thead><tr><th>Appraisal period</th><th>Submitted</th><th>Score</th><th>Status</th><th>Latest Decision & Feedback</th><th>Actions</th></tr></thead><tbody>{subs.map(s=>{const latest=s.reviews?.[0];const revReqCount=(s.reviews||[]).filter(r=>r.decision==='REVISION').length;const isFocused=focusedSubmission?.id===s.id;return <tr key={s.id} className={highlightedSubmissionId===s.id||isFocused?'highlighted-row':''}><td><b>{s.period_name}</b></td><td>{fmtDateTime(s.submitted_at)}</td><td>{moneyOrScore(s.total_score)}</td><td><StatusBadge status={s.status}/></td><td>{latest?<div className="table-feedback-cell"><small><b>{latest.reviewer_name||'Reviewer'}</b> · {fmtDateTime(latest.created_at)}</small><small className="table-feedback-comment">{latest.comments||'No comment'}</small>{(s.reviews.length>1||revReqCount>0)&&<small className="hint">{s.reviews.length} decision(s){revReqCount>0?` · ${revReqCount} revision request(s)`:''}</small>}</div>:<span className="hint">Awaiting review</span>}</td><td><div className="inline-actions">{subs.length>1&&<button type="button" className="tiny-btn" onClick={()=>setSelectedHistoryId(s.id)}>{isFocused?'Viewing':'History'}</button>}<button type="button" className="download-btn" onClick={()=>download(s.id)}><ArrowDownToLine size={15}/> PDF</button></div></td></tr>})}</tbody></table></div>}</div></>
+ return <><PageIntro title="My appraisal" description="Review your verified activity score, submit your annual appraisal and track review decisions."/>{error&&<div className="alert error">{error}</div>}{success&&<div className="alert success">{success}</div>}<div className="appraisal-summary"><div className="score-card"><span className="eyebrow light-text">CURRENT INDICATIVE SCORE</span><strong>{score?.policy?.configured?moneyOrScore(score.total_score):'—'}</strong><span>Points from verified activities</span><div className="score-foot">Final evaluation is subject to your institution's approved policy.</div></div><div className="panel score-breakdown"><div className="panel-heading"><div><h3>Score breakdown</h3><p>Only verified records are included{score?.policy?.version?` · Policy v${score.policy.version}`:''}.</p></div><ChartNoAxesCombined size={20}/></div>{score?.breakdown?.map(row=>{const hasCap=row.max_points!==null&&row.max_points!==undefined;const isCapped=Boolean(row.is_capped)||(hasCap&&Number(row.raw_subtotal||0)>Number(row.max_points));const isDisabled=row.is_enabled===false;return <div className="breakdown-row" key={row.category}><div className="breakdown-label-group"><span>{row.label} <small>({row.verified_count} verified × {moneyOrScore(row.points_per_item)} pts{hasCap?` · max ${moneyOrScore(row.max_points)} pts`:' · no cap'})</small></span>{isDisabled&&<span className="status-badge neutral">Disabled</span>}{isCapped&&<span className="status-badge warn" title={`Uncapped score: ${moneyOrScore(row.raw_subtotal)} points`}>Capped at {moneyOrScore(row.max_points)}</span>}</div><b>{moneyOrScore(row.subtotal)}</b></div>})}<div className="breakdown-row breakdown-total"><span><b>Total verified score</b></span><b>{score?.policy?.configured?`${moneyOrScore(score?.total_score)} pts`:'—'}</b></div></div></div>{score?.note&&<div className={`alert ${score.policy?.configured?'success':'error'} score-note`} role="status">{score.note}</div>}{isRevision&&<div className="alert warn revision-instructions-box" role="alert"><AlertCircle size={18}/><div><b>Revision requested — action required</b>{latestActiveReview&&<p className="revision-feedback-quote"><b>{latestActiveReview.reviewer_name||'Reviewer'}</b> ({fmtDateTime(latestActiveReview.created_at)}): "{latestActiveReview.comments}"</p>}<ol className="revision-steps"><li>Open <Link to="/activities"><b>My activities</b></Link> to add, edit, or upload supporting evidence for activities in <b>{activePeriod?.name||'this appraisal period'}</b>.</li><li>Summarize your updates below and click <b>Resubmit appraisal for review</b> to re-lock and send your revised submission to your reviewer.</li></ol><Link to="/activities" className="secondary-btn" style={{marginTop:'8px'}}>Update my activities <ChevronRight size={14}/></Link></div></div>}{isLockedSubmission&&<div className="alert info" role="status"><Lock size={16}/><span>Your appraisal is currently <b>{activeSubmission.status.replace('_',' ').toLowerCase()}</b> and locked. Activities cannot be modified unless your reviewer requests a revision.</span></div>}{user.role==='FACULTY'&&(!activeSubmission||isRevision)&&<div className="panel submit-panel"><div><h3>{isRevision?'Resubmit revised appraisal':'Submit appraisal'}</h3><p>{isRevision?'Ensure your revised activities and supporting documents are accurate before resubmitting. Resubmitting will re-lock activities.':'Check that activities and supporting evidence are complete before submitting.'}</p><div className="period-info">Active appraisal period: <b>{activePeriod?.name||'No active period configured'}</b></div></div><label>Faculty statement / summary<textarea rows="3" value={statement} onChange={e=>setStatement(e.target.value)} placeholder="Summarize your key contributions or revisions made…"/></label><button className="primary-btn" onClick={submit} disabled={busy||!periods.some(p=>p.is_active)||!score?.policy?.configured}>{busy?'Submitting…':(isRevision?'Resubmit appraisal for review':'Submit for review')} <ChevronRight size={16}/></button></div>}{focusedSubmission&&<AppraisalDecisionHistory submission={focusedSubmission}/>}<div className="panel table-panel"><div className="table-toolbar"><div><h3>Submission history</h3><p>Track your submitted appraisal reports and open decision history for any period.</p></div></div>{subs.length===0?<EmptyState title="No submissions yet" description="Your submitted appraisal forms will appear here."/>:<div className="table-wrap"><table><thead><tr><th>Appraisal period</th><th>Submitted</th><th>Score</th><th>Status</th><th>Latest Decision & Feedback</th><th>Actions</th></tr></thead><tbody>{subs.map(s=>{const latest=s.reviews?.[0];const revReqCount=(s.reviews||[]).filter(r=>r.decision==='REVISION').length;const isFocused=focusedSubmission?.id===s.id;return <tr key={s.id} className={highlightedSubmissionId===s.id||isFocused?'highlighted-row':''}><td><b>{s.period_name}</b></td><td>{fmtDateTime(s.submitted_at)}</td><td>{moneyOrScore(s.total_score)}</td><td><StatusBadge status={s.status}/></td><td>{latest?<div className="table-feedback-cell"><small><b>{latest.reviewer_name||'Reviewer'}</b> · {fmtDateTime(latest.created_at)}</small><small className="table-feedback-comment">{latest.comments||'No comment'}</small>{(s.reviews.length>1||revReqCount>0)&&<small className="hint">{s.reviews.length} decision(s){revReqCount>0?` · ${revReqCount} revision request(s)`:''}</small>}</div>:<span className="hint">Awaiting review</span>}</td><td><div className="inline-actions">{subs.length>1&&<button type="button" className="tiny-btn" onClick={()=>setSelectedHistoryId(s.id)}>{isFocused?'Viewing':'History'}</button>}<button type="button" className="download-btn" onClick={()=>download(s.id)}><ArrowDownToLine size={15}/> PDF</button></div></td></tr>})}</tbody></table></div>}</div></>
 }
 
 function Reviews({user,onNotificationsChanged}){
@@ -1478,12 +1544,99 @@ function AdminPeriodsTab(){
 }
 
 function AdminCriteriaTab(){
- const [criteria,setCriteria]=useState([]);const [loading,setLoading]=useState(true);const [error,setError]=useState('')
- useEffect(()=>{api.get('criteria/').then(({data})=>setCriteria(data.results||data||[])).catch(e=>setError(apiErrorMessage(e,'Unable to load appraisal criteria.'))).finally(()=>setLoading(false))},[])
+ const [criteria,setCriteria]=useState([]);const [loading,setLoading]=useState(true);const [error,setError]=useState('');const [success,setSuccess]=useState('')
+ const [editingCat,setEditingCat]=useState('');const [draft,setDraft]=useState({points_per_item:'0',max_points:'',description:'',is_enabled:true});const [busy,setBusy]=useState(false);const [publishing,setPublishing]=useState(false)
+
+ const load=async()=>{
+  setLoading(true)
+  try{
+   const {data}=await api.get('criteria/')
+   setCriteria(data.results||data||[])
+  }catch(e){
+   setError(apiErrorMessage(e,'Unable to load appraisal criteria.'))
+  }finally{
+   setLoading(false)
+  }
+ }
+ useEffect(()=>{load()},[])
+
+ const byCategory=Object.fromEntries(criteria.map(c=>[c.category,c]))
+ const startEdit=(cat)=>{
+  const existing=byCategory[cat]
+  setEditingCat(cat)
+  setDraft({
+   points_per_item:existing?String(existing.points_per_item):'0',
+   max_points:existing&&existing.max_points!=null?String(existing.max_points):'',
+   description:existing?.description||'',
+   is_enabled:existing?Boolean(existing.is_enabled):true,
+  })
+  setError('');setSuccess('')
+ }
+
+ const saveCriterion=async(cat,label)=>{
+  const pts=Number(draft.points_per_item)
+  const rawCap=String(draft.max_points).trim()
+  const cap=rawCap===''?null:Number(rawCap)
+  if(draft.points_per_item===''||Number.isNaN(pts)||pts<0){
+   setError(`${label}: Points per item must be zero or greater.`)
+   return
+  }
+  if(cap!==null&&(Number.isNaN(cap)||cap<0)){
+   setError(`${label}: Maximum category score must be zero or greater, or left blank for no limit.`)
+   return
+  }
+  if(draft.is_enabled&&cap!==null&&pts>0&&cap<pts){
+   setError(`${label}: Maximum category score cannot be less than points per item for an enabled category.`)
+   return
+  }
+  setBusy(true);setError('');setSuccess('')
+  const payload={
+   category:cat,
+   points_per_item:pts,
+   max_points:cap,
+   description:draft.description.trim(),
+   is_enabled:Boolean(draft.is_enabled),
+  }
+  try{
+   const existing=byCategory[cat]
+   if(existing?.id){
+    await api.patch(`criteria/${existing.id}/`,payload)
+   }else{
+    await api.post('criteria/',payload)
+   }
+   setEditingCat('')
+   setSuccess(`Saved criterion for ${label}.`)
+   await load()
+  }catch(e){
+   setError(apiErrorMessage(e,'Could not save appraisal criterion.'))
+  }finally{
+   setBusy(false)
+  }
+ }
+
+ const publishToActivePeriod=async()=>{
+  setPublishing(true);setError('');setSuccess('')
+  try{
+   const {data}=await api.post('criteria/apply_to_period/',{})
+   setSuccess(`Published configured criteria as approved policy version ${data.version} for the active period.`)
+  }catch(e){
+   setError(apiErrorMessage(e,'Could not publish criteria to the active period.'))
+  }finally{
+   setPublishing(false)
+  }
+ }
+
  return <div className="panel table-panel">
-  <div className="table-toolbar"><div><h3>Appraisal criteria</h3><p>Activity categories and baseline points. Period-specific scoring is managed through policies.</p></div><Link to="/criteria" className="secondary-btn">Manage scoring policies <ChevronRight size={15}/></Link></div>
+  <div className="table-toolbar">
+   <div><h3>Appraisal criteria</h3><p>Configure university-approved category points and optional category score caps. Publish to lock a versioned policy for the active appraisal period.</p></div>
+   <div className="inline-actions">
+    <button type="button" className="primary-btn" onClick={publishToActivePeriod} disabled={publishing||loading||criteria.length===0}>{publishing?'Publishing…':'Publish to active period'}</button>
+    <Link to="/criteria" className="secondary-btn">Policy versions <ChevronRight size={15}/></Link>
+   </div>
+  </div>
   {error&&<div className="alert error" role="alert" style={{margin:'0 20px'}}>{error}</div>}
-  {loading?<div className="loading-card">Loading criteria…</div>:criteria.length===0?<EmptyState title="No criteria configured" description="Criteria can be seeded or added in Django Admin; policies control scoring."/>:<div className="table-wrap"><table><thead><tr><th>Category</th><th>Points per item</th><th>Description</th><th>Status</th></tr></thead><tbody>{criteria.map(c=><tr key={c.id}><td><b>{c.category_label}</b></td><td>{moneyOrScore(c.points_per_item)}</td><td>{c.description||'—'}</td><td>{c.is_enabled?<span className="status-badge good">Enabled</span>:<span className="status-badge neutral">Disabled</span>}</td></tr>)}</tbody></table></div>}
+  {success&&<div className="alert success" role="status" style={{margin:'0 20px'}}>{success}</div>}
+  {loading?<div className="loading-card">Loading criteria…</div>:<div className="table-wrap"><table><thead><tr><th>Category</th><th>Points / item</th><th>Category max cap</th><th>Description</th><th>Status</th><th>Actions</th></tr></thead><tbody>{categories.map(([cat,label])=>{const c=byCategory[cat];const isEditing=editingCat===cat;return <tr key={cat}><td><b>{c?.category_label||label}</b><small>{cat}</small></td><td>{isEditing?<input type="number" min="0" step="0.01" aria-label={`Points per item for ${label}`} value={draft.points_per_item} onChange={e=>setDraft(d=>({...d,points_per_item:e.target.value}))} style={{width:'95px'}}/>:(c?moneyOrScore(c.points_per_item):'0')}</td><td>{isEditing?<input type="number" min="0" step="0.01" placeholder="No limit" aria-label={`Maximum score for ${label}`} value={draft.max_points} onChange={e=>setDraft(d=>({...d,max_points:e.target.value}))} style={{width:'105px'}}/>:(c?.max_points!=null?moneyOrScore(c.max_points):'No cap')}</td><td>{isEditing?<input aria-label={`Description for ${label}`} value={draft.description} onChange={e=>setDraft(d=>({...d,description:e.target.value}))} maxLength={250} placeholder="Optional rule note"/>:(c?.description||'—')}</td><td>{isEditing?<label style={{display:'inline-flex',alignItems:'center',gap:'5px',margin:0,fontSize:'11px'}}><input type="checkbox" style={{width:'auto'}} aria-label={`Enable ${label}`} checked={draft.is_enabled} onChange={e=>setDraft(d=>({...d,is_enabled:e.target.checked}))}/> Enabled</label>:(c?(c.is_enabled?<span className="status-badge good">Enabled</span>:<span className="status-badge neutral">Disabled</span>):<span className="status-badge neutral">Unconfigured</span>)}</td><td>{isEditing?<div className="inline-actions"><button type="button" className="tiny-btn green" onClick={()=>saveCriterion(cat,label)} disabled={busy}>{busy?'Saving…':'Save'}</button><button type="button" className="tiny-btn" onClick={()=>setEditingCat('')} disabled={busy}>Cancel</button></div>:<button type="button" className="tiny-btn" onClick={()=>startEdit(cat)} aria-label={`Configure ${label}`}><Pencil size={11}/> {c?'Edit':'Configure'}</button>}</td></tr>})}</tbody></table></div>}
  </div>
 }
 
@@ -1496,6 +1649,144 @@ function AdminDashboard(){
   {tab==='hod'&&<AdminAccountsTab key="hod" role="HOD" label="HOD"/>}
   {tab==='periods'&&<AdminPeriodsTab/>}
   {tab==='criteria'&&<AdminCriteriaTab/>}
+ </>
+}
+
+function ReportsAnalytics({user}){
+ const isAdmin=user.role==='ADMIN'||Boolean(user.is_superuser)
+ const [periods,setPeriods]=useState([])
+ const [periodFilter,setPeriodFilter]=useState('')
+ const [deptFilter,setDeptFilter]=useState('')
+ const [statusFilter,setStatusFilter]=useState('')
+ const [data,setData]=useState(null)
+ const [loading,setLoading]=useState(true)
+ const [exporting,setExporting]=useState('')
+ const [error,setError]=useState('')
+
+ useEffect(()=>{
+  api.get('periods/').then(r=>setPeriods(r.data.results||r.data||[])).catch(()=>{})
+ },[])
+
+ const buildParams=(overrideDept=null)=>{
+  const params={}
+  if(periodFilter)params.period=periodFilter
+  if(statusFilter)params.status=statusFilter
+  const effectiveDept=overrideDept!==null?overrideDept:(isAdmin?deptFilter:'')
+  if(effectiveDept)params.department=effectiveDept
+  return params
+ }
+
+ const load=async()=>{
+  setLoading(true);setError('')
+  try{
+   const {data:res}=await api.get('dashboard/',{params:buildParams()})
+   setData(res)
+  }catch(e){
+   setError(apiErrorMessage(e,'Unable to load appraisal analytics.'))
+  }finally{
+   setLoading(false)
+  }
+ }
+
+ useEffect(()=>{load()},[periodFilter,deptFilter,statusFilter])
+
+ const downloadExport=async(kind,overrideDept=null)=>{
+  const key=overrideDept?`${kind}:${overrideDept}`:kind
+  setExporting(key);setError('')
+  try{
+   const endpoint=kind==='csv'?'submissions/export_csv/':'submissions/consolidated_pdf/'
+   const ext=kind==='csv'?'csv':'pdf'
+   const slug=(overrideDept||deptFilter||(isAdmin?'university':user.department)||'report').toLowerCase().replace(/[^a-z0-9]+/g,'-')
+   const {data:blob}=await api.get(endpoint,{params:buildParams(overrideDept),responseType:'blob'})
+   const url=URL.createObjectURL(blob)
+   const link=document.createElement('a')
+   link.href=url
+   link.download=`appraisal-${kind==='csv'?'export':'consolidated-report'}-${slug}.${ext}`
+   link.click()
+   if(typeof URL.revokeObjectURL==='function')URL.revokeObjectURL(url)
+  }catch(e){
+   setError(apiErrorMessage(e,`Could not download ${kind.toUpperCase()} export.`))
+  }finally{
+   setExporting('')
+  }
+ }
+
+ const sc=data?.status_counts||{total:data?.submission_count||0,submitted:data?.submitted_count||0,under_review:data?.under_review_count||0,pending:data?.pending_count||0,revision:data?.revision_count||0,approved:data?.approved_count||0,rejected:data?.rejected_count||0}
+ const totalSubs=Math.max(1,sc.total||0)
+ const statusBars=[
+  {key:'SUBMITTED',label:'Submitted',count:sc.submitted||0,tone:'blue'},
+  {key:'UNDER_REVIEW',label:'Under review',count:sc.under_review||0,tone:'amber'},
+  {key:'REVISION',label:'Revision requested',count:sc.revision||0,tone:'orange'},
+  {key:'APPROVED',label:'Approved',count:sc.approved||0,tone:'green'},
+  {key:'REJECTED',label:'Rejected',count:sc.rejected||0,tone:'red'},
+ ]
+ const deptStats=data?.department_stats||[]
+ const catBreakdown=data?.category_breakdown||[]
+
+ return <>
+  <PageIntro
+   title={isAdmin?'Institutional analytics & reports':'Department analytics & reports'}
+   description={isAdmin?'University-wide and department-level appraisal statistics, category score distribution and consolidated exports.':`Appraisal submission summary, category breakdown and consolidated reports for ${user.department||'your department'}.`}
+   action={<div className="inline-actions">
+    <button type="button" className="secondary-btn" onClick={()=>downloadExport('csv')} disabled={Boolean(exporting)||loading}><ArrowDownToLine size={15}/> {exporting==='csv'?'Exporting…':'Export CSV'}</button>
+    <button type="button" className="primary-btn" onClick={()=>downloadExport('pdf')} disabled={Boolean(exporting)||loading}><FileText size={15}/> {exporting==='pdf'?'Generating…':'Consolidated PDF'}</button>
+   </div>}
+  />
+  <div className="review-tools analytics-filters" role="region" aria-label="Report filters">
+   <select aria-label="Filter by appraisal period" value={periodFilter} onChange={e=>setPeriodFilter(e.target.value)}>
+    <option value="">All appraisal periods</option>
+    {periods.map(p=><option key={p.id} value={String(p.id)}>{p.name}{p.is_active?' (Active)':''}</option>)}
+   </select>
+   {isAdmin?<select aria-label="Filter by department" value={deptFilter} onChange={e=>setDeptFilter(e.target.value)}>
+    <option value="">All departments (University-wide)</option>
+    {(data?.available_departments||[]).map(d=><option key={d} value={d}>{d}</option>)}
+   </select>:<span className="role-pill" aria-label="Scoped department">Department: {user.department||'Unassigned'}</span>}
+   <select aria-label="Filter by submission status" value={statusFilter} onChange={e=>setStatusFilter(e.target.value)}>
+    <option value="">All statuses</option>
+    <option value="SUBMITTED">Submitted</option>
+    <option value="UNDER_REVIEW">Under review</option>
+    <option value="REVISION">Revision requested</option>
+    <option value="APPROVED">Approved</option>
+    <option value="REJECTED">Rejected</option>
+   </select>
+   {(periodFilter||deptFilter||statusFilter)&&<button type="button" className="secondary-btn" onClick={()=>{setPeriodFilter('');setDeptFilter('');setStatusFilter('')}}>Reset filters</button>}
+  </div>
+  {error&&<div className="alert error" role="alert">{error}</div>}
+  {loading&&!data?<div className="loading-card">Loading analytics…</div>:data&&<>
+   <div className="stats-grid">
+    <StatCard label="Total submissions" value={sc.total} caption={`${data.faculty_count} faculty in scope`} icon={ClipboardList}/>
+    <StatCard label="Pending review" value={sc.pending} caption={`${sc.revision} revision requested`} icon={ActivityIcon} tone="orange"/>
+    <StatCard label="Approved / Rejected" value={`${sc.approved} / ${sc.rejected}`} caption={`${sc.approved} approved · ${sc.rejected} rejected`} icon={ShieldCheck} tone="green"/>
+    <StatCard label="Average verified score" value={moneyOrScore(data.score_summary?.average_score)} caption={`Total: ${moneyOrScore(data.score_summary?.total_score)} pts`} icon={ChartNoAxesCombined} tone="purple"/>
+   </div>
+
+   <div className="content-grid" style={{marginBottom:'17px'}}>
+    <section className="panel" aria-label="Submission status breakdown">
+     <div className="panel-heading"><div><h3>Submission status breakdown</h3><p>Counts across review lifecycle stages for the current filter scope.</p></div></div>
+     <div className="simple-bar-list">
+      {statusBars.map(row=>{const pct=sc.total>0?Math.round((row.count/totalSubs)*100):0;return <div className="simple-bar-row" key={row.key}>
+       <div className="simple-bar-meta"><span>{row.label}</span><b>{row.count} <small>({pct}%)</small></b></div>
+       <div className="simple-bar-track"><div className={`simple-bar-fill ${row.tone}`} style={{width:`${pct}%`}}/></div>
+      </div>})}
+     </div>
+    </section>
+
+    <section className="panel" aria-label="Category score breakdown">
+     <div className="panel-heading"><div><h3>Category-wise score breakdown</h3><p>Aggregated verified points across submitted appraisals (respecting configured caps).</p></div></div>
+     <div className="simple-bar-list">
+      {catBreakdown.map(cat=><div className="simple-bar-row" key={cat.category}>
+       <div className="simple-bar-meta"><span>{cat.label} <small>({cat.verified_count} verified)</small></span><b>{moneyOrScore(cat.total_points)} pts <small>({cat.share_percent}%)</small></b></div>
+       <div className="simple-bar-track"><div className="simple-bar-fill blue" style={{width:`${Math.min(100,cat.share_percent||0)}%`}}/></div>
+      </div>)}
+     </div>
+    </section>
+   </div>
+
+   <div className="panel table-panel">
+    <div className="table-toolbar"><div><h3>Department-wise submission statistics</h3><p>{isAdmin?'Comparison across university departments.':'Consolidated summary for your assigned department.'}</p></div></div>
+    {deptStats.length===0?<EmptyState title="No department records" description="No faculty or submissions match the current filter selection."/>:<div className="table-wrap"><table><thead><tr><th>Department</th><th>Faculty</th><th>Submissions</th><th>Pending</th><th>Revision req.</th><th>Approved</th><th>Rejected</th><th>Avg. score</th><th>Report</th></tr></thead><tbody>{deptStats.map(d=><tr key={d.department}><td><b>{d.department}</b></td><td>{d.faculty_count}</td><td>{d.submission_count}</td><td>{d.pending_count}</td><td>{d.revision_count}</td><td>{d.approved_count}</td><td>{d.rejected_count}</td><td>{moneyOrScore(d.average_score)}</td><td><button type="button" className="download-btn" disabled={Boolean(exporting)} onClick={()=>downloadExport('pdf',d.department)} aria-label={`Download consolidated report for ${d.department}`}><ArrowDownToLine size={13}/> PDF</button></td></tr>)}</tbody></table></div>}
+   </div>
+  </>}
  </>
 }
 
