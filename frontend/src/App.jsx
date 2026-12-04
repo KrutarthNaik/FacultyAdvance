@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
-import { Activity as ActivityIcon, AlertCircle, ArrowDownToLine, Bell, BookOpen, BriefcaseBusiness, ChartNoAxesCombined, CheckCircle2, ChevronRight, ClipboardList, Eye, FileText, GraduationCap, LayoutDashboard, Lock, LogOut, Menu, Pencil, Plus, RefreshCw, Search, ShieldCheck, Trash2, UserRound, X } from 'lucide-react'
+import { Activity as ActivityIcon, AlertCircle, ArrowDownToLine, Bell, BookOpen, BriefcaseBusiness, ChartNoAxesCombined, CheckCircle2, ChevronRight, ClipboardList, Eye, FileText, GraduationCap, LayoutDashboard, Lock, LogOut, Menu, Pencil, Plus, RefreshCw, Search, Settings, ShieldCheck, Trash2, UserRound, X } from 'lucide-react'
 import api from './api'
 
 const categories = [
@@ -179,6 +179,7 @@ function App() {
     { to:'/activities', label:'Department activities', icon:BookOpen },
     { to:'/reviews', label:'Appraisal reviews', icon:ShieldCheck },
     { to:'/notifications', label:'Notifications', icon:Bell },
+    { to:'/administration', label:'Administration', icon:Settings },
     { to:'/criteria', label:'Criteria', icon:FileText },
   ] : [
     { to:'/', label:'Overview', icon:LayoutDashboard },
@@ -203,6 +204,7 @@ function App() {
         <Route path="/reviews" element={isReviewer ? <Reviews user={user} onNotificationsChanged={notifyWorkflowUpdated}/> : <Navigate to="/" replace />} />
         <Route path="/notifications" element={<NotificationsPage syncVersion={notifVersion} unreadTotal={unreadCount} onSyncParent={refreshNotifications} />} />
         <Route path="/profile" element={<Profile user={user} onUpdated={setUser} />} />
+        <Route path="/administration" element={user.role === 'ADMIN' || user.is_superuser ? <AdminDashboard currentUser={user} /> : <Navigate to="/" replace />} />
         <Route path="/criteria" element={user.role === 'ADMIN' ? <CriteriaManagement /> : <Navigate to="/" replace />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes></div>
@@ -1404,6 +1406,97 @@ function EvidencePreviewModal({evidence,onClose}){
    </div>
   </div>
  </div>
+}
+
+function AdminAccountsTab({role,label}){
+ const [rows,setRows]=useState([]);const [search,setSearch]=useState('');const [appliedSearch,setAppliedSearch]=useState('');const [page,setPage]=useState(1);const [pageInfo,setPageInfo]=useState({count:0,next:null,previous:null})
+ const [loading,setLoading]=useState(true);const [error,setError]=useState('');const [success,setSuccess]=useState('')
+ const [editingId,setEditingId]=useState(null);const [department,setDepartment]=useState('');const [busy,setBusy]=useState(false)
+ const load=async()=>{
+  setLoading(true);setError('')
+  try{
+   const {data}=await api.get('users/',{params:{role,search:appliedSearch||undefined,page,ordering:'first_name'}})
+   setRows(data.results||data||[]);setPageInfo({count:data.count??(data.results||data||[]).length,next:data.next||null,previous:data.previous||null})
+  }catch(e){setError(apiErrorMessage(e,`Unable to load ${label.toLowerCase()} accounts.`))}finally{setLoading(false)}
+ }
+ useEffect(()=>{load()},[role,appliedSearch,page])
+ const applySearch=e=>{e.preventDefault();setPage(1);setAppliedSearch(search.trim())}
+ const startEdit=u=>{setEditingId(u.id);setDepartment(u.department||'');setSuccess('');setError('')}
+ const saveDepartment=async u=>{
+  const value=department.trim()
+  if(!value){setError('Department cannot be empty.');return}
+  setBusy(true);setError('');setSuccess('')
+  try{
+   const {data}=await api.patch(`users/${u.id}/`,{department:value})
+   setRows(current=>current.map(item=>item.id===u.id?{...item,...data}:item))
+   setEditingId(null);setSuccess(`Department for ${u.first_name||u.username} updated to ${data.department}.`)
+  }catch(e){setError(apiErrorMessage(e,'Could not update department.'))}finally{setBusy(false)}
+ }
+ return <div className="panel table-panel">
+  <div className="table-toolbar"><div><h3>{label} accounts</h3><p>{pageInfo.count} account(s) · assign or correct each account's department.</p></div>
+   <form className="search-form" onSubmit={applySearch} role="search"><div className="search-input"><Search size={16}/><input aria-label={`Search ${label.toLowerCase()} accounts`} value={search} onChange={e=>setSearch(e.target.value)} placeholder="Name, username, employee code or department"/></div><button className="secondary-btn" type="submit">Search</button></form></div>
+  {error&&<div className="alert error" role="alert" style={{margin:'0 20px'}}>{error}</div>}
+  {success&&<div className="alert success" role="status" style={{margin:'0 20px'}}>{success}</div>}
+  {loading?<div className="loading-card">Loading accounts…</div>:rows.length===0?<EmptyState title={`No ${label.toLowerCase()} accounts found`} description={appliedSearch?'Try a different search term.':'Accounts will appear here once they exist.'}/>:<div className="table-wrap"><table><thead><tr><th>Name</th><th>Username</th><th>Employee code</th><th>Email</th><th>Department</th><th>Actions</th></tr></thead><tbody>{rows.map(u=><tr key={u.id}><td><b>{`${u.first_name||''} ${u.last_name||''}`.trim()||u.username}</b><small>{u.designation||''}</small></td><td>{u.username}</td><td>{u.employee_code||'—'}</td><td>{u.email||'—'}</td><td>{editingId===u.id?<input aria-label={`Department for ${u.username}`} value={department} onChange={e=>setDepartment(e.target.value)} maxLength={120}/>:(u.department||'Unassigned')}</td><td>{editingId===u.id?<div className="inline-actions"><button type="button" className="tiny-btn green" onClick={()=>saveDepartment(u)} disabled={busy}>{busy?'Saving…':'Save'}</button><button type="button" className="tiny-btn" onClick={()=>setEditingId(null)} disabled={busy}>Cancel</button></div>:<button type="button" className="tiny-btn" onClick={()=>startEdit(u)} aria-label={`Change department for ${u.username}`}><Pencil size={11}/> Change department</button>}</td></tr>)}</tbody></table></div>}
+  {(pageInfo.previous||pageInfo.next)&&<div className="table-toolbar"><span className="hint">Page {page}</span><div className="inline-actions"><button type="button" className="secondary-btn" disabled={!pageInfo.previous||loading} onClick={()=>setPage(p=>Math.max(1,p-1))}>Previous</button><button type="button" className="secondary-btn" disabled={!pageInfo.next||loading} onClick={()=>setPage(p=>p+1)}>Next</button></div></div>}
+ </div>
+}
+
+function AdminPeriodsTab(){
+ const blank={name:'',start_date:'',end_date:''}
+ const [periods,setPeriods]=useState([]);const [loading,setLoading]=useState(true);const [error,setError]=useState('');const [success,setSuccess]=useState('')
+ const [form,setForm]=useState(blank);const [editing,setEditing]=useState(null);const [showForm,setShowForm]=useState(false);const [fieldErrors,setFieldErrors]=useState({});const [busy,setBusy]=useState(false)
+ const load=async()=>{setLoading(true);try{const {data}=await api.get('periods/');setPeriods(data.results||data||[])}catch(e){setError(apiErrorMessage(e,'Unable to load appraisal periods.'))}finally{setLoading(false)}}
+ useEffect(()=>{load()},[])
+ const openCreate=()=>{setEditing(null);setForm(blank);setFieldErrors({});setError('');setSuccess('');setShowForm(true)}
+ const openEdit=p=>{setEditing(p);setForm({name:p.name,start_date:p.start_date,end_date:p.end_date});setFieldErrors({});setError('');setSuccess('');setShowForm(true)}
+ const change=e=>{setForm(current=>({...current,[e.target.name]:e.target.value}))}
+ const submit=async e=>{
+  e.preventDefault();setBusy(true);setError('');setSuccess('');setFieldErrors({})
+  try{
+   if(editing)await api.patch(`periods/${editing.id}/`,form);else await api.post('periods/',form)
+   setSuccess(editing?'Appraisal period updated.':'Appraisal period created. Activate it when it should accept submissions.')
+   setShowForm(false);setEditing(null);setForm(blank);await load()
+  }catch(err){
+   const data=err.response?.data
+   if(data&&typeof data==='object'&&!data.detail){const next={};Object.entries(data).forEach(([k,v])=>{next[k]=(Array.isArray(v)?v:[v]).join(' ')});setFieldErrors(next)}
+   setError(apiErrorMessage(err,'Could not save the appraisal period.'))
+  }finally{setBusy(false)}
+ }
+ const activate=async p=>{setBusy(true);setError('');setSuccess('');try{await api.post(`periods/${p.id}/activate/`);setSuccess(`${p.name} is now the active appraisal period.`);await load()}catch(err){setError(apiErrorMessage(err,'Could not activate this period.'))}finally{setBusy(false)}}
+ return <div className="panel table-panel">
+  <div className="table-toolbar"><div><h3>Appraisal periods</h3><p>Only one period can be active at a time.</p></div><button type="button" className="primary-btn" onClick={openCreate}><Plus size={15}/> New period</button></div>
+  {error&&<div className="alert error" role="alert" style={{margin:'0 20px'}}>{error}</div>}
+  {success&&<div className="alert success" role="status" style={{margin:'0 20px'}}>{success}</div>}
+  {showForm&&<form className="activity-form" onSubmit={submit} style={{padding:'0 20px'}} aria-label={editing?'Edit appraisal period':'Create appraisal period'}>
+   <div className="form-grid"><label>Period name<input name="name" value={form.name} onChange={change} required maxLength={120} aria-invalid={Boolean(fieldErrors.name)}/>{fieldErrors.name&&<small className="field-error">{fieldErrors.name}</small>}</label>
+    <div className="form-grid"><label>Start date<input type="date" name="start_date" value={form.start_date} onChange={change} required/>{fieldErrors.start_date&&<small className="field-error">{fieldErrors.start_date}</small>}</label><label>End date<input type="date" name="end_date" value={form.end_date} onChange={change} required/>{fieldErrors.end_date&&<small className="field-error">{fieldErrors.end_date}</small>}</label></div></div>
+   {fieldErrors.non_field_errors&&<small className="field-error">{fieldErrors.non_field_errors}</small>}
+   <div className="form-actions"><button type="button" className="secondary-btn" onClick={()=>setShowForm(false)} disabled={busy}>Cancel</button><button className="primary-btn" disabled={busy}>{busy?'Saving…':(editing?'Save period':'Create period')}</button></div></form>}
+  {loading?<div className="loading-card">Loading periods…</div>:periods.length===0?<EmptyState title="No appraisal periods" description="Create the first period to start collecting appraisals."/>:<div className="table-wrap"><table><thead><tr><th>Name</th><th>Start</th><th>End</th><th>Status</th><th>Actions</th></tr></thead><tbody>{periods.map(p=><tr key={p.id}><td><b>{p.name}</b></td><td>{fmtDate(p.start_date)}</td><td>{fmtDate(p.end_date)}</td><td>{p.is_active?<span className="status-badge good">Active</span>:<span className="status-badge neutral">Inactive</span>}</td><td><div className="inline-actions"><button type="button" className="tiny-btn" onClick={()=>openEdit(p)} aria-label={`Edit period ${p.name}`}><Pencil size={11}/> Edit</button>{!p.is_active&&<button type="button" className="tiny-btn green" onClick={()=>activate(p)} disabled={busy} aria-label={`Activate period ${p.name}`}>Activate</button>}</div></td></tr>)}</tbody></table></div>}
+ </div>
+}
+
+function AdminCriteriaTab(){
+ const [criteria,setCriteria]=useState([]);const [loading,setLoading]=useState(true);const [error,setError]=useState('')
+ useEffect(()=>{api.get('criteria/').then(({data})=>setCriteria(data.results||data||[])).catch(e=>setError(apiErrorMessage(e,'Unable to load appraisal criteria.'))).finally(()=>setLoading(false))},[])
+ return <div className="panel table-panel">
+  <div className="table-toolbar"><div><h3>Appraisal criteria</h3><p>Activity categories and baseline points. Period-specific scoring is managed through policies.</p></div><Link to="/criteria" className="secondary-btn">Manage scoring policies <ChevronRight size={15}/></Link></div>
+  {error&&<div className="alert error" role="alert" style={{margin:'0 20px'}}>{error}</div>}
+  {loading?<div className="loading-card">Loading criteria…</div>:criteria.length===0?<EmptyState title="No criteria configured" description="Criteria can be seeded or added in Django Admin; policies control scoring."/>:<div className="table-wrap"><table><thead><tr><th>Category</th><th>Points per item</th><th>Description</th><th>Status</th></tr></thead><tbody>{criteria.map(c=><tr key={c.id}><td><b>{c.category_label}</b></td><td>{moneyOrScore(c.points_per_item)}</td><td>{c.description||'—'}</td><td>{c.is_enabled?<span className="status-badge good">Enabled</span>:<span className="status-badge neutral">Disabled</span>}</td></tr>)}</tbody></table></div>}
+ </div>
+}
+
+function AdminDashboard(){
+ const tabs=[['faculty','Faculty accounts'],['hod','HOD accounts'],['periods','Appraisal periods'],['criteria','Appraisal criteria']]
+ const [tab,setTab]=useState('faculty')
+ return <><PageIntro title="University administration" description="Manage accounts, department assignments, appraisal periods and criteria without leaving the portal."/>
+  <div className="notif-filter-bar" role="tablist" aria-label="Administration sections">{tabs.map(([key,label])=><button key={key} type="button" role="tab" aria-selected={tab===key} className={`notif-filter-btn ${tab===key?'active':''}`} onClick={()=>setTab(key)}>{label}</button>)}</div>
+  {tab==='faculty'&&<AdminAccountsTab key="faculty" role="FACULTY" label="Faculty"/>}
+  {tab==='hod'&&<AdminAccountsTab key="hod" role="HOD" label="HOD"/>}
+  {tab==='periods'&&<AdminPeriodsTab/>}
+  {tab==='criteria'&&<AdminCriteriaTab/>}
+ </>
 }
 
 function EmptyState({title,description}){return <div className="empty-state"><div className="empty-icon"><FileText size={22}/></div><b>{title}</b><p>{description}</p></div>}

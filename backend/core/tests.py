@@ -2907,3 +2907,117 @@ class FacultyProfileManagementTests(APITestCase):
 
 
 
+
+class AdministratorDashboardPermissionTests(APITestCase):
+    """Administrative APIs used by the React administrator dashboard."""
+
+    def setUp(self):
+        self.admin = User.objects.create_user(
+            username="dash_admin", email="dash_admin@example.edu", password="SecurePassword123!",
+            role=User.Role.ADMIN, department="Administration", employee_code="DADM1", email_verified=True,
+        )
+        self.hod = User.objects.create_user(
+            username="dash_hod", email="dash_hod@example.edu", password="SecurePassword123!",
+            role=User.Role.HOD, department="Physics", employee_code="DHOD1", email_verified=True,
+        )
+        self.faculty = User.objects.create_user(
+            username="dash_faculty", email="dash_faculty@example.edu", password="SecurePassword123!",
+            role=User.Role.FACULTY, department="Physics", employee_code="DFAC1",
+            first_name="Zoya", last_name="Khan", email_verified=True,
+        )
+        self.other_faculty = User.objects.create_user(
+            username="dash_other", email="dash_other@example.edu", password="SecurePassword123!",
+            role=User.Role.FACULTY, department="Chemistry", employee_code="DFAC2", email_verified=True,
+        )
+        self.period = AppraisalPeriod.objects.create(
+            name="Dash period", start_date=date(2026, 4, 1), end_date=date(2027, 3, 31), is_active=True,
+        )
+
+    def test_unauthenticated_requests_are_rejected(self):
+        for url in ("/api/users/", "/api/periods/", "/api/criteria/"):
+            self.assertEqual(self.client.get(url).status_code, 401, url)
+        self.assertEqual(self.client.post("/api/periods/", {}, format="json").status_code, 401)
+
+    def test_faculty_and_hod_cannot_use_administrative_apis(self):
+        for actor in (self.faculty, self.hod):
+            self.client.force_authenticate(actor)
+            self.assertEqual(self.client.get("/api/users/").status_code, 403)
+            self.assertEqual(self.client.get(f"/api/users/{self.other_faculty.pk}/").status_code, 403)
+            self.assertEqual(
+                self.client.patch(
+                    f"/api/users/{self.other_faculty.pk}/", {"department": "Hacked"}, format="json"
+                ).status_code,
+                403,
+            )
+            self.assertEqual(self.client.get("/api/criteria/").status_code, 403)
+            self.assertEqual(
+                self.client.post(
+                    "/api/periods/",
+                    {"name": "Illicit", "start_date": "2028-04-01", "end_date": "2029-03-31"},
+                    format="json",
+                ).status_code,
+                403,
+            )
+            self.assertEqual(
+                self.client.patch(f"/api/periods/{self.period.pk}/", {"name": "Renamed"}, format="json").status_code,
+                403,
+            )
+            self.assertEqual(self.client.post(f"/api/periods/{self.period.pk}/activate/").status_code, 403)
+        self.other_faculty.refresh_from_db()
+        self.assertEqual(self.other_faculty.department, "Chemistry")
+        self.period.refresh_from_db()
+        self.assertEqual(self.period.name, "Dash period")
+        # Periods remain readable (needed by faculty workflows) but not writable.
+        self.client.force_authenticate(self.faculty)
+        self.assertEqual(self.client.get("/api/periods/").status_code, 200)
+
+    def test_admin_lists_filters_and_searches_accounts_by_role(self):
+        self.client.force_authenticate(self.admin)
+        faculty_list = self.client.get("/api/users/", {"role": "FACULTY"})
+        self.assertEqual(faculty_list.status_code, 200)
+        self.assertEqual(
+            {u["username"] for u in faculty_list.data["results"]}, {"dash_faculty", "dash_other"}
+        )
+        hod_list = self.client.get("/api/users/", {"role": "HOD"})
+        self.assertEqual([u["username"] for u in hod_list.data["results"]], ["dash_hod"])
+        searched = self.client.get("/api/users/", {"role": "FACULTY", "search": "Zoya"})
+        self.assertEqual([u["username"] for u in searched.data["results"]], ["dash_faculty"])
+        # An unrecognised role filter is ignored rather than breaking the listing.
+        self.assertEqual(self.client.get("/api/users/", {"role": "bogus"}).status_code, 200)
+        for row in faculty_list.data["results"]:
+            self.assertNotIn("password", row)
+
+    def test_admin_department_assignment_is_audited_and_scoped(self):
+        self.client.force_authenticate(self.admin)
+        response = self.client.patch(
+            f"/api/users/{self.faculty.pk}/", {"department": "Mathematics"}, format="json"
+        )
+        self.assertEqual(response.status_code, 200)
+        self.faculty.refresh_from_db()
+        self.assertEqual(self.faculty.department, "Mathematics")
+        self.assertEqual(self.faculty.role, User.Role.FACULTY)
+        event = AuditEvent.objects.filter(event_type="account_updated", object_id=str(self.faculty.pk)).last()
+        self.assertIsNotNone(event)
+        self.assertIn("department", event.details["changed_fields"])
+
+    def test_admin_manages_periods_and_lists_criteria(self):
+        self.client.force_authenticate(self.admin)
+        created = self.client.post(
+            "/api/periods/",
+            {"name": "AY 2028-29", "start_date": "2028-04-01", "end_date": "2029-03-31"},
+            format="json",
+        )
+        self.assertEqual(created.status_code, 201)
+        self.assertFalse(created.data["is_active"])
+        edited = self.client.patch(
+            f"/api/periods/{created.data['id']}/", {"name": "AY 2028-29 (revised)"}, format="json"
+        )
+        self.assertEqual(edited.status_code, 200)
+        self.assertEqual(edited.data["name"], "AY 2028-29 (revised)")
+        invalid = self.client.post(
+            "/api/periods/",
+            {"name": "Bad dates", "start_date": "2030-04-01", "end_date": "2030-03-01"},
+            format="json",
+        )
+        self.assertEqual(invalid.status_code, 400)
+        self.assertEqual(self.client.get("/api/criteria/").status_code, 200)

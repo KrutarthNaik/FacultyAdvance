@@ -702,4 +702,91 @@ describe('sign-in experience', () => {
     expect(screen.getByRole('link', { name: /Update my activities/i })).toHaveAttribute('href', '/activities')
     expect(screen.getByRole('button', { name: /Resubmit appraisal for review/i })).toBeEnabled()
   })
+
+  it('lets an administrator list/search accounts, reassign a department, and view periods and criteria', async () => {
+    localStorage.setItem('access_token', 'admin-token')
+    window.history.replaceState({}, '', '/administration')
+    const facultyRows = [
+      { id: 7, username: 'zoya', first_name: 'Zoya', last_name: 'Khan', employee_code: 'F007', email: 'zoya@example.edu', department: 'Physics', designation: 'Lecturer' },
+    ]
+    api.get.mockImplementation((url, config) => {
+      if (url === 'auth/me/') return Promise.resolve({ data: { id: 1, username: 'admin', role: 'ADMIN', first_name: 'Uma' } })
+      if (url === 'notifications/') return Promise.resolve({ data: { count: 0, unread_count: 0, results: [] } })
+      if (url === 'users/') {
+        const role = config?.params?.role
+        if (role === 'HOD') {
+          return Promise.resolve({ data: { count: 1, next: null, previous: null, results: [{ id: 9, username: 'drhod', first_name: 'Hari', last_name: 'Om', employee_code: 'H009', email: 'h@example.edu', department: 'Chemistry' }] } })
+        }
+        return Promise.resolve({ data: { count: 1, next: null, previous: null, results: facultyRows } })
+      }
+      if (url === 'periods/') {
+        return Promise.resolve({ data: { results: [{ id: 2, name: 'AY 2026-27', start_date: '2026-04-01', end_date: '2027-03-31', is_active: true }] } })
+      }
+      if (url === 'criteria/') {
+        return Promise.resolve({ data: { results: [{ id: 1, category: 'PUBLICATION', category_label: 'Research publication', points_per_item: '10.00', description: 'Peer reviewed', is_enabled: true }] } })
+      }
+      return Promise.reject(new Error(`Unexpected GET ${url}`))
+    })
+    api.patch.mockResolvedValue({ data: { ...facultyRows[0], department: 'Mathematics' } })
+    api.post.mockResolvedValue({ data: { id: 3 } })
+
+    const user = userEvent.setup()
+    render(<BrowserRouter><App /></BrowserRouter>)
+
+    expect(await screen.findByRole('heading', { name: 'University administration', level: 2 })).toBeVisible()
+    expect(await screen.findByText('Zoya Khan')).toBeVisible()
+    expect(api.get).toHaveBeenCalledWith('users/', { params: { role: 'FACULTY', search: undefined, page: 1, ordering: 'first_name' } })
+
+    // Search is sent to the existing users API
+    await user.type(screen.getByLabelText('Search faculty accounts'), 'Zoya')
+    await user.click(screen.getByRole('button', { name: 'Search' }))
+    await waitFor(() => expect(api.get).toHaveBeenCalledWith('users/', { params: { role: 'FACULTY', search: 'Zoya', page: 1, ordering: 'first_name' } }))
+
+    // Department assignment through PATCH /users/{id}/
+    await user.click(screen.getByRole('button', { name: 'Change department for zoya' }))
+    const deptInput = screen.getByLabelText('Department for zoya')
+    await user.clear(deptInput)
+    await user.type(deptInput, 'Mathematics')
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(api.patch).toHaveBeenCalledWith('users/7/', { department: 'Mathematics' }))
+    expect(await screen.findByText(/updated to Mathematics/i)).toBeVisible()
+
+    // HOD tab
+    await user.click(screen.getByRole('tab', { name: 'HOD accounts' }))
+    expect(await screen.findByText('Hari Om')).toBeVisible()
+
+    // Periods tab: list, create
+    await user.click(screen.getByRole('tab', { name: 'Appraisal periods' }))
+    expect(await screen.findByText('AY 2026-27')).toBeVisible()
+    await user.click(screen.getByRole('button', { name: /New period/i }))
+    await user.type(screen.getByLabelText('Period name'), 'AY 2027-28')
+    await user.type(screen.getByLabelText('Start date'), '2027-04-01')
+    await user.type(screen.getByLabelText('End date'), '2028-03-31')
+    await user.click(screen.getByRole('button', { name: 'Create period' }))
+    await waitFor(() => expect(api.post).toHaveBeenCalledWith('periods/', { name: 'AY 2027-28', start_date: '2027-04-01', end_date: '2028-03-31' }))
+
+    // Criteria tab
+    await user.click(screen.getByRole('tab', { name: 'Appraisal criteria' }))
+    expect(await screen.findByText('Research publication')).toBeVisible()
+  })
+
+  it('hides administration from faculty and HOD users and redirects direct visits', async () => {
+    for (const role of ['FACULTY', 'HOD']) {
+      localStorage.setItem('access_token', 'token')
+      window.history.replaceState({}, '', '/administration')
+      api.get.mockImplementation((url) => {
+        if (url === 'auth/me/') return Promise.resolve({ data: { id: 5, username: 'person', role, first_name: 'Pat' } })
+        if (url === 'notifications/') return Promise.resolve({ data: { count: 0, unread_count: 0, results: [] } })
+        if (url === 'dashboard/') return Promise.resolve({ data: { role, activity_count: 0, verified_activities: 0, publication_count: 0, project_count: 0, faculty_count: 0, submission_count: 0, pending_count: 0, approved_count: 0, score: { total_score: '0' } } })
+        return Promise.reject(new Error(`Unexpected GET ${url}`))
+      })
+      const { unmount } = render(<BrowserRouter><App /></BrowserRouter>)
+      expect(await screen.findByText(/Good to see you/i)).toBeVisible()
+      expect(screen.queryByRole('link', { name: 'Administration' })).not.toBeInTheDocument()
+      expect(screen.queryByRole('heading', { name: 'University administration' })).not.toBeInTheDocument()
+      expect(api.get).not.toHaveBeenCalledWith('users/', expect.anything())
+      unmount()
+      vi.clearAllMocks()
+    }
+  })
 })

@@ -415,6 +415,13 @@ class UserViewSet(viewsets.ModelViewSet):
     search_fields = ["username", "first_name", "last_name", "employee_code", "department"]
     ordering_fields = ["username", "first_name", "last_name", "department", "date_joined"]
 
+    def get_queryset(self):
+        qs = super().get_queryset()
+        role = (self.request.query_params.get("role") or "").strip().upper()
+        if role in {choice for choice, _ in User.Role.choices}:
+            qs = qs.filter(role=role)
+        return qs
+
     def perform_create(self, serializer):
         user = serializer.save()
         record_audit_event(
