@@ -975,4 +975,100 @@ describe('sign-in experience', () => {
       URL.revokeObjectURL = originalRevokeObjectURL
     }
   })
+
+  it('resolves relative proxy and explicit deployment API base URLs accurately', async () => {
+    const { resolveApiBaseUrl } = await vi.importActual('./api')
+    expect(resolveApiBaseUrl('')).toBe('/api/')
+    expect(resolveApiBaseUrl(undefined)).toBe('/api/')
+    expect(resolveApiBaseUrl('https://api.university.edu')).toBe('https://api.university.edu/api/')
+    expect(resolveApiBaseUrl('https://api.university.edu/api')).toBe('https://api.university.edu/api/')
+    expect(resolveApiBaseUrl('https://api.university.edu/api/')).toBe('https://api.university.edu/api/')
+  })
+
+  it('handles valid registration and distinguishes connectivity, CORS, validation, and server errors', async () => {
+    window.history.replaceState({}, '', '/register')
+    const user = userEvent.setup()
+    render(<BrowserRouter><App /></BrowserRouter>)
+
+    await user.type(screen.getByLabelText('First name'), 'Asha')
+    await user.type(screen.getByLabelText('Last name'), 'Patel')
+    await user.type(screen.getByLabelText('Username'), 'asha_patel')
+    await user.type(screen.getByLabelText('Official email'), 'asha.patel@university.edu')
+    await user.type(screen.getByLabelText('Employee code'), 'FAC808')
+    await user.type(screen.getByLabelText('Department'), 'Computer Engineering')
+    await user.type(screen.getByLabelText('Designation'), 'Assistant Professor')
+    await user.type(screen.getByLabelText(/Password/i), 'FacultyStrongPass123!')
+
+    const submitBtn = () => screen.getByRole('button', { name: /Create account/i })
+
+    // 1. Valid registration
+    api.post.mockResolvedValueOnce({
+      data: { detail: 'Account created. Check your email to verify the address before signing in.' },
+    })
+    await user.click(submitBtn())
+    expect(await screen.findByRole('status')).toHaveTextContent(
+      'Account created. Check your email to verify the address before signing in.',
+    )
+    expect(api.post).toHaveBeenCalledWith('auth/register/', expect.objectContaining({
+      username: 'asha_patel',
+      email: 'asha.patel@university.edu',
+      employee_code: 'FAC808',
+      department: 'Computer Engineering',
+    }))
+
+    // 2. Backend unavailable (502 proxy error)
+    api.post.mockRejectedValueOnce({
+      response: {
+        status: 502,
+        data: {
+          detail: 'Registration and API backend is unreachable. Start the FacultyAdvance Django server and try again.',
+          code: 'backend_unavailable',
+        },
+      },
+    })
+    await user.click(submitBtn())
+    expect(await screen.findByRole('alert')).toHaveTextContent('backend is unreachable')
+
+    // 3. Same-origin network failure vs Cross-origin CORS / connection refused error
+    api.post.mockRejectedValueOnce({ message: 'Network Error' })
+    await user.click(submitBtn())
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not connect to the registration service')
+
+    api.defaults.baseURL = 'http://127.0.0.1:8000/api/'
+    try {
+      api.post.mockRejectedValueOnce({ message: 'Network Error' })
+      await user.click(submitBtn())
+      expect(await screen.findByRole('alert')).toHaveTextContent('blocked by CORS')
+    } finally {
+      api.defaults.baseURL = '/api/'
+    }
+
+    // 4. Existing username, existing email, invalid password, and non-JSON 500 server error
+    const errorCases = [
+      {
+        rejection: { response: { status: 400, data: { username: ['A user with that username already exists.'] } } },
+        expected: 'Username unavailable: A user with that username already exists.',
+      },
+      {
+        rejection: { response: { status: 400, data: { email: ['An account with this email address already exists.'] } } },
+        expected: 'Email already registered: An account with this email address already exists.',
+      },
+      {
+        rejection: { response: { status: 400, data: { password: ['This password is too common.'] } } },
+        expected: 'Invalid password: This password is too common.',
+      },
+      {
+        rejection: { response: { status: 500, data: '<html><body>Internal traceback</body></html>' } },
+        expected: 'A server error occurred while creating your account. Please try again later or contact your administrator.',
+      },
+    ]
+
+    for (const testCase of errorCases) {
+      api.post.mockRejectedValueOnce(testCase.rejection)
+      await user.click(submitBtn())
+      const alert = await screen.findByRole('alert')
+      expect(alert).toHaveTextContent(testCase.expected)
+      expect(alert.textContent).not.toContain('<html>')
+    }
+  })
 })

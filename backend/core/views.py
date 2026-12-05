@@ -247,8 +247,9 @@ class RegisterView(generics.CreateAPIView):
                 {"detail": "Public registration is disabled. Contact your institution's administrator."},
                 status=status.HTTP_403_FORBIDDEN,
             )
-        response = super().create(request, *args, **kwargs)
-        user = User.objects.get(username=request.data.get("username"))
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        user = serializer.save()
         record_audit_event(
             actor=user,
             event_type="account_registered",
@@ -270,7 +271,7 @@ class RegisterView(generics.CreateAPIView):
             )
         return Response(
             {"detail": "Account created. Check your email to verify the address before signing in."},
-            status=response.status_code,
+            status=status.HTTP_201_CREATED,
         )
 
 

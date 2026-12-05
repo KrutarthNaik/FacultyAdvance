@@ -75,18 +75,123 @@ const validateEvidenceFile = (file) => {
   }
   return null
 }
+const isCrossOriginApiBase = (rawBaseUrl) => {
+  const baseUrl = String(rawBaseUrl || '').trim()
+  if (!/^https?:\/\//i.test(baseUrl) || typeof window === 'undefined' || !window.location?.origin) {
+    return false
+  }
+  try {
+    return new URL(baseUrl).origin !== window.location.origin
+  } catch {
+    return false
+  }
+}
+
+const formatValidationEntries = (data, labelMap = null) => {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return ''
+  const messages = Object.entries(data).flatMap(([field, value]) => {
+    const items = (Array.isArray(value) ? value : [value])
+      .filter((message) => message !== null && message !== undefined && message !== '')
+      .map((message) => (typeof message === 'string' ? message.trim() : JSON.stringify(message)))
+      .filter(Boolean)
+    if (!items.length) return []
+    if (!labelMap) {
+      return items.map((message) => `${field}: ${message}`)
+    }
+    if (field === 'username' && items.some((msg) => /already exists|already taken/i.test(msg))) {
+      return [`Username unavailable: ${items.join(' ')}`]
+    }
+    if (field === 'email') {
+      const prefix = items.some((msg) => /already exists/i.test(msg)) ? 'Email already registered' : 'Invalid email'
+      return [`${prefix}: ${items.join(' ')}`]
+    }
+    if (field === 'password') {
+      return [`Invalid password: ${items.join(' ')}`]
+    }
+    if (field === 'non_field_errors') {
+      return items
+    }
+    const label = labelMap[field] || field.replace(/_/g, ' ')
+    return [`${label}: ${items.join(' ')}`]
+  })
+  return messages.join(' ')
+}
+
 const apiErrorMessage = (error, fallback) => {
-  const data = error.response?.data
-  if (typeof data?.detail === 'string') return data.detail
-  if (data && typeof data === 'object') {
-    const messages = Object.entries(data).flatMap(([field, value]) =>
-      (Array.isArray(value) ? value : [value]).map(message =>
-        `${field}: ${typeof message === 'string' ? message : JSON.stringify(message)}`,
-      ),
-    )
-    if (messages.length) return messages.join(' ')
+  const response = error?.response
+  if (!response) return fallback
+  const data = response.data
+  if (data && typeof data === 'object' && !Array.isArray(data)) {
+    if (typeof data.detail === 'string' && data.detail.trim()) return data.detail
+    const formatted = formatValidationEntries(data)
+    if (formatted) return formatted
+  }
+  if (response.status >= 500) {
+    return 'A server error occurred while processing the request. Please try again later.'
   }
   return fallback
+}
+
+const registrationFieldLabels = {
+  first_name: 'First name',
+  last_name: 'Last name',
+  username: 'Username',
+  email: 'Official email',
+  employee_code: 'Employee code',
+  department: 'Department',
+  designation: 'Designation',
+  phone: 'Phone',
+  orcid_id: 'ORCID iD',
+}
+
+const registrationErrorMessage = (error) => {
+  const response = error?.response
+  if (!response) {
+    if (error?.code === 'ECONNABORTED') {
+      return 'Registration request timed out. Verify that the backend server is running and check your network connection.'
+    }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return 'Network connection failure. Check your internet or local network connection and try again.'
+    }
+    if (isCrossOriginApiBase(api.defaults?.baseURL)) {
+      return 'Browser could not reach the registration API (connection refused or blocked by CORS). Verify the backend is running and allows this frontend origin.'
+    }
+    return 'Could not connect to the registration service. Check your network connection and verify the server is running.'
+  }
+
+  const { status, data } = response
+  const detail = data && typeof data === 'object' && !Array.isArray(data) && typeof data.detail === 'string'
+    ? data.detail.trim()
+    : ''
+
+  if (status === 502 || status === 503 || status === 504) {
+    if (data && typeof data === 'object' && data.code === 'backend_unavailable' && detail) {
+      return detail
+    }
+    if (detail) return detail
+    return 'Registration service is temporarily unavailable. Check that the FacultyAdvance backend server is running and try again.'
+  }
+  if (status === 404 || status === 405) {
+    return 'Registration API endpoint (/api/auth/register/) was not found. Verify VITE_API_URL or the local backend port points to the FacultyAdvance Django server.'
+  }
+  if (status === 403) {
+    return detail || "Public registration is disabled. Contact your institution's administrator."
+  }
+  if (status === 429) {
+    return 'Too many registration attempts. Please wait before trying again.'
+  }
+  if (status === 400) {
+    if (detail) return detail
+    const formatted = formatValidationEntries(data, registrationFieldLabels)
+    if (formatted) return formatted
+    return 'Invalid registration details. Check all required fields and try again.'
+  }
+  if (status >= 500) {
+    return detail || 'A server error occurred while creating your account. Please try again later or contact your administrator.'
+  }
+  if (detail) return detail
+  const formatted = formatValidationEntries(data, registrationFieldLabels)
+  return formatted || 'Unable to complete registration. Please check your details and try again.'
 }
 
 function Protected({ user, children }) { return user ? children : <Navigate to="/login" replace /> }
@@ -228,10 +333,10 @@ function GoogleSSOCallback({onLogin}) {
 }
 
 function Register(){
- const [form,setForm]=useState({username:'',email:'',first_name:'',last_name:'',employee_code:'',department:'',designation:'',password:''});const [msg,setMsg]=useState('');const [err,setErr]=useState('')
+ const [form,setForm]=useState({username:'',email:'',first_name:'',last_name:'',employee_code:'',department:'',designation:'',password:''});const [msg,setMsg]=useState('');const [err,setErr]=useState('');const [busy,setBusy]=useState(false)
  const change=e=>setForm({...form,[e.target.name]:e.target.value})
- const submit=async e=>{e.preventDefault();setMsg('');setErr('');try{const {data}=await api.post('auth/register/',form);setMsg(data.detail||'Account created. Check your email to verify the address before signing in.')}catch(error){setErr(apiErrorMessage(error,'Could not reach the registration service. Check that the backend is running and refresh the page.'))}}
- return <div className="auth-layout"><div className="auth-showcase"><div className="brand light"><div className="brand-mark"><GraduationCap size={22}/></div><b>FacultyAdvance</b></div><div className="showcase-copy"><span className="eyebrow light-text">JOIN YOUR UNIVERSITY WORKSPACE</span><h1>Your academic journey,<br/>beautifully organized.</h1><p>Create your faculty account to maintain your academic contributions and appraisal history.</p></div><div className="showcase-footer">Faculty appraisal · Research discovery · Digital reporting</div></div><div className="auth-form-wrap"><form className="auth-card" onSubmit={submit}><span className="eyebrow">FACULTY REGISTRATION</span><h2>Create your account</h2><p className="muted">New registrations are assigned the Faculty role and must verify email before signing in.</p>{msg&&<div className="alert success">{msg}</div>}{err&&<div className="alert error">{err}</div>}<div className="form-grid"><label>First name<input name="first_name" value={form.first_name} onChange={change} required/></label><label>Last name<input name="last_name" value={form.last_name} onChange={change} required/></label></div><label>Username<input name="username" value={form.username} onChange={change} required/></label><label>Official email<input name="email" type="email" value={form.email} onChange={change} required/></label><div className="form-grid"><label>Employee code<input name="employee_code" value={form.employee_code} onChange={change} required/></label><label>Department<input name="department" value={form.department} onChange={change} required/></label></div><label>Designation<input name="designation" value={form.designation} onChange={change}/></label><label>Password (12+ characters, three character types)<input name="password" type="password" value={form.password} onChange={change} minLength="12" autoComplete="new-password" required/></label><button className="primary-btn full">Create account <ChevronRight size={17}/></button><p className="auth-switch">Already registered? <Link to="/login">Sign in</Link></p></form></div></div>
+ const submit=async e=>{e.preventDefault();if(busy)return;setMsg('');setErr('');setBusy(true);try{const {data}=await api.post('auth/register/',form);setMsg(data.detail||'Account created. Check your email to verify the address before signing in.')}catch(error){setErr(registrationErrorMessage(error))}finally{setBusy(false)}}
+ return <div className="auth-layout"><div className="auth-showcase"><div className="brand light"><div className="brand-mark"><GraduationCap size={22}/></div><b>FacultyAdvance</b></div><div className="showcase-copy"><span className="eyebrow light-text">JOIN YOUR UNIVERSITY WORKSPACE</span><h1>Your academic journey,<br/>beautifully organized.</h1><p>Create your faculty account to maintain your academic contributions and appraisal history.</p></div><div className="showcase-footer">Faculty appraisal · Research discovery · Digital reporting</div></div><div className="auth-form-wrap"><form className="auth-card" onSubmit={submit}><span className="eyebrow">FACULTY REGISTRATION</span><h2>Create your account</h2><p className="muted">New registrations are assigned the Faculty role and must verify email before signing in.</p>{msg&&<div className="alert success" role="status">{msg}</div>}{err&&<div className="alert error" role="alert">{err}</div>}<div className="form-grid"><label>First name<input name="first_name" value={form.first_name} onChange={change} required/></label><label>Last name<input name="last_name" value={form.last_name} onChange={change} required/></label></div><label>Username<input name="username" value={form.username} onChange={change} required/></label><label>Official email<input name="email" type="email" value={form.email} onChange={change} required/></label><div className="form-grid"><label>Employee code<input name="employee_code" value={form.employee_code} onChange={change} required/></label><label>Department<input name="department" value={form.department} onChange={change} required/></label></div><label>Designation<input name="designation" value={form.designation} onChange={change}/></label><label>Password (12+ characters, three character types)<input name="password" type="password" value={form.password} onChange={change} minLength="12" autoComplete="new-password" required/></label><button className="primary-btn full" disabled={busy}>{busy?'Creating account…':'Create account'} <ChevronRight size={17}/></button><p className="auth-switch">Already registered? <Link to="/login">Sign in</Link></p></form></div></div>
 }
 
 function PasswordRecovery(){

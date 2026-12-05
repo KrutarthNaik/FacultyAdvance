@@ -1,10 +1,25 @@
 import axios from 'axios'
 
-const configuredApiUrl = import.meta.env.VITE_API_URL || (
-  import.meta.env.DEV ? 'http://127.0.0.1:8000/api/' : '/api/'
-)
+export function resolveApiBaseUrl(rawUrl = import.meta.env.VITE_API_URL) {
+  const trimmed = String(rawUrl || '').trim()
+  if (!trimmed) {
+    return '/api/'
+  }
+  if (/^https?:\/\//i.test(trimmed)) {
+    const parsed = new URL(trimmed)
+    if (!parsed.pathname || parsed.pathname === '/') {
+      parsed.pathname = '/api/'
+    } else if (!parsed.pathname.endsWith('/')) {
+      parsed.pathname = `${parsed.pathname}/`
+    }
+    return parsed.toString()
+  }
+  return trimmed.endsWith('/') ? trimmed : `${trimmed}/`
+}
+
 const api = axios.create({
-  baseURL: configuredApiUrl.endsWith('/') ? configuredApiUrl : `${configuredApiUrl}/`,
+  baseURL: resolveApiBaseUrl(),
+  timeout: 15000,
 })
 api.interceptors.request.use((config) => {
   const token = localStorage.getItem('access_token')

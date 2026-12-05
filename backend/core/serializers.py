@@ -143,17 +143,136 @@ class UserSerializer(serializers.ModelSerializer):
         return cleaned
 
 class RegisterSerializer(serializers.ModelSerializer):
-    password = serializers.CharField(write_only=True, min_length=12)
+    email = serializers.EmailField(required=True)
+    first_name = serializers.CharField(required=True, max_length=150)
+    last_name = serializers.CharField(required=True, max_length=150)
+    employee_code = serializers.CharField(required=True, max_length=30)
+    department = serializers.CharField(required=True, max_length=120)
+    password = serializers.CharField(write_only=True, min_length=12, trim_whitespace=False)
+
     class Meta:
         model = User
-        fields = ["username", "email", "first_name", "last_name", "password", "employee_code", "department", "designation", "phone", "orcid_id"]
-    def validate_password(self, value):
-        password_validation.validate_password(value)
-        return value
+        fields = [
+            "username",
+            "email",
+            "first_name",
+            "last_name",
+            "password",
+            "employee_code",
+            "department",
+            "designation",
+            "phone",
+            "orcid_id",
+        ]
+        extra_kwargs = {
+            "username": {"validators": []},
+            "orcid_id": {"validators": []},
+        }
+
+    def validate_username(self, value):
+        cleaned = (value or "").strip()
+        if not cleaned:
+            raise serializers.ValidationError("Username is required.")
+        username_field = User._meta.get_field("username")
+        errors = []
+        for validator in username_field.validators:
+            try:
+                validator(cleaned)
+            except DjangoValidationError as exc:
+                errors.extend(exc.messages)
+        if errors:
+            raise serializers.ValidationError(errors)
+        if User.objects.filter(username__iexact=cleaned).exists():
+            raise serializers.ValidationError("A user with that username already exists.")
+        return cleaned
+
+    def validate_email(self, value):
+        cleaned = (value or "").strip().lower()
+        if not cleaned:
+            raise serializers.ValidationError("Official email address is required.")
+        if User.objects.filter(email__iexact=cleaned).exists():
+            raise serializers.ValidationError("An account with this email address already exists.")
+        return cleaned
+
+    def validate_first_name(self, value):
+        cleaned = (value or "").strip()
+        if not cleaned:
+            raise serializers.ValidationError("First name is required.")
+        return cleaned
+
+    def validate_last_name(self, value):
+        cleaned = (value or "").strip()
+        if not cleaned:
+            raise serializers.ValidationError("Last name is required.")
+        return cleaned
+
+    def validate_employee_code(self, value):
+        cleaned = (value or "").strip()
+        if not cleaned:
+            raise serializers.ValidationError("Employee code is required.")
+        if User.objects.filter(employee_code__iexact=cleaned).exists():
+            raise serializers.ValidationError("An account with this employee code already exists.")
+        return cleaned
+
+    def validate_department(self, value):
+        cleaned = (value or "").strip()
+        if not cleaned:
+            raise serializers.ValidationError("Department is required.")
+        return cleaned
+
+    def validate_designation(self, value):
+        return (value or "").strip()
+
+    def validate_phone(self, value):
+        cleaned = (value or "").strip()
+        if not cleaned:
+            return ""
+        digits = [ch for ch in cleaned if ch.isdigit()]
+        if not re.fullmatch(r"[0-9+\-() ]{7,20}", cleaned) or len(digits) < 7 or len(digits) > 15:
+            raise serializers.ValidationError(
+                "Enter a valid phone number (7 to 15 digits; +, -, spaces, and parentheses allowed)."
+            )
+        return cleaned
+
+    def validate_orcid_id(self, value):
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if not re.fullmatch(r"\d{4}-\d{4}-\d{4}-\d{3}[\dX]", cleaned):
+            raise serializers.ValidationError(
+                "Enter a valid ORCID iD in the format 0000-0002-1825-0097."
+            )
+        if User.objects.filter(orcid_id=cleaned).exists():
+            raise serializers.ValidationError("This ORCID iD is already linked to another account.")
+        return cleaned
+
+    def validate(self, attrs):
+        candidate = User(
+            username=attrs.get("username", ""),
+            email=attrs.get("email", ""),
+            first_name=attrs.get("first_name", ""),
+            last_name=attrs.get("last_name", ""),
+        )
+        try:
+            password_validation.validate_password(attrs["password"], user=candidate)
+        except DjangoValidationError as exc:
+            raise serializers.ValidationError({"password": list(exc.messages)})
+        return attrs
 
     def create(self, validated_data):
         password = validated_data.pop("password")
-        return User.objects.create_user(password=password, role="FACULTY", **validated_data)
+        for protected_field in ("role", "is_staff", "is_superuser", "email_verified"):
+            validated_data.pop(protected_field, None)
+        return User.objects.create_user(
+            password=password,
+            role=User.Role.FACULTY,
+            is_staff=False,
+            is_superuser=False,
+            email_verified=False,
+            **validated_data,
+        )
 
 class StrongTokenObtainPairSerializer(TokenObtainPairSerializer):
     def validate(self, attrs):

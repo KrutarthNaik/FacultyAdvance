@@ -12,8 +12,35 @@ if (process.env.VERCEL === '1') {
   }
 }
 
+const devApiTarget = (process.env.VITE_DEV_API_PROXY || 'http://127.0.0.1:8000').trim().replace(/\/+$/, '')
+
+function createBackendProxyConfig(target) {
+  const proxyConfig = {
+    target,
+    changeOrigin: true,
+    configure(proxy) {
+      proxy.on('error', (_err, _req, res) => {
+        if (res && !res.headersSent && typeof res.writeHead === 'function') {
+          res.writeHead(502, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({
+            detail: 'Registration and API backend is unreachable. Start the FacultyAdvance Django server and try again.',
+            code: 'backend_unavailable',
+          }))
+        }
+      })
+    },
+  }
+  return {
+    '/api': proxyConfig,
+    '/django-admin': proxyConfig,
+  }
+}
+
+const devProxy = createBackendProxyConfig(devApiTarget)
+
 export default defineConfig({
   plugins: [react()],
-  server: { port: 5173 },
+  server: { port: 5173, proxy: devProxy },
+  preview: { proxy: devProxy },
   test: { environment: 'jsdom', setupFiles: './src/test-setup.js' },
 })

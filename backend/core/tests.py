@@ -812,6 +812,7 @@ class DataRetentionTests(TestCase):
 )
 class AccountSecurityWorkflowTests(APITestCase):
     def setUp(self):
+        cache.clear()
         mail.outbox.clear()
 
     @override_settings(DEBUG=True)
@@ -904,6 +905,201 @@ class AccountSecurityWorkflowTests(APITestCase):
             format="json",
         )
         self.assertEqual(reused.status_code, 400)
+
+    def test_registration_trims_fields_assigns_faculty_only_and_preserves_verification_login(self):
+        response = self.client.post(
+            "/api/auth/register/",
+            {
+                "username": "  trimmed_faculty  ",
+                "email": "  Trimmed.Faculty@Example.EDU  ",
+                "first_name": "  Asha  ",
+                "last_name": "  Patel  ",
+                "password": "FacultyStrongPass123!",
+                "employee_code": "  FAC901  ",
+                "department": "  Physics  ",
+                "designation": "Assistant Professor",
+                "role": "ADMIN",
+                "is_staff": True,
+                "is_superuser": True,
+                "email_verified": True,
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, 201)
+        user = User.objects.get(username="trimmed_faculty")
+        self.assertEqual(user.email, "trimmed.faculty@example.edu")
+        self.assertEqual(user.employee_code, "FAC901")
+        self.assertEqual(user.department, "Physics")
+        self.assertEqual(user.role, User.Role.FACULTY)
+        self.assertFalse(user.is_staff)
+        self.assertFalse(user.is_superuser)
+        self.assertFalse(user.email_verified)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertIn("https://app.example.edu/verify-email?token=", mail.outbox[0].body)
+
+        unverified_login = self.client.post(
+            "/api/auth/token/",
+            {"username": "trimmed_faculty", "password": "FacultyStrongPass123!"},
+            format="json",
+        )
+        self.assertEqual(unverified_login.status_code, 400)
+
+        token = parse_qs(urlsplit(mail.outbox[0].body.splitlines()[-1]).query)["token"][0]
+        verify_res = self.client.post("/api/auth/verify-email/", {"token": token}, format="json")
+        self.assertEqual(verify_res.status_code, 200)
+
+        verified_login = self.client.post(
+            "/api/auth/token/",
+            {"username": "trimmed_faculty", "password": "FacultyStrongPass123!"},
+            format="json",
+        )
+        self.assertEqual(verified_login.status_code, 200)
+        self.assertIn("access", verified_login.data)
+
+    def test_registration_rejects_duplicate_username_email_and_employee_code(self):
+        User.objects.create_user(
+            username="existing_user",
+            email="existing.faculty@example.edu",
+            password="ExistingStrongPass123!",
+            first_name="Existing",
+            last_name="Faculty",
+            employee_code="EMP500",
+            department="Chemistry",
+            role=User.Role.FACULTY,
+            email_verified=True,
+        )
+
+        dup_username = self.client.post(
+            "/api/auth/register/",
+            {
+                "username": " EXISTING_USER ",
+                "email": "unique1@example.edu",
+                "first_name": "Test",
+                "last_name": "One",
+                "password": "FacultyStrongPass123!",
+                "employee_code": "EMP501",
+                "department": "Physics",
+            },
+            format="json",
+        )
+        self.assertEqual(dup_username.status_code, 400)
+        self.assertIn("username", dup_username.data)
+
+        dup_email = self.client.post(
+            "/api/auth/register/",
+            {
+                "username": "unique_user_1",
+                "email": "EXISTING.FACULTY@example.edu",
+                "first_name": "Test",
+                "last_name": "Two",
+                "password": "FacultyStrongPass123!",
+                "employee_code": "EMP502",
+                "department": "Physics",
+            },
+            format="json",
+        )
+        self.assertEqual(dup_email.status_code, 400)
+        self.assertIn("email", dup_email.data)
+        self.assertIn("already exists", str(dup_email.data["email"][0]))
+
+        dup_code = self.client.post(
+            "/api/auth/register/",
+            {
+                "username": "unique_user_2",
+                "email": "unique2@example.edu",
+                "first_name": "Test",
+                "last_name": "Three",
+                "password": "FacultyStrongPass123!",
+                "employee_code": "emp500",
+                "department": "Physics",
+            },
+            format="json",
+        )
+        self.assertEqual(dup_code.status_code, 400)
+        self.assertIn("employee_code", dup_code.data)
+
+    def test_registration_rejects_invalid_and_similar_passwords(self):
+        short_res = self.client.post(
+            "/api/auth/register/",
+            {
+                "username": "pw_short",
+                "email": "pw_short@example.edu",
+                "first_name": "Short",
+                "last_name": "Pass",
+                "password": "Short1!",
+                "employee_code": "PW001",
+                "department": "Physics",
+            },
+            format="json",
+        )
+        self.assertEqual(short_res.status_code, 400)
+        self.assertIn("password", short_res.data)
+
+        weak_classes = self.client.post(
+            "/api/auth/register/",
+            {
+                "username": "pw_weak",
+                "email": "pw_weak@example.edu",
+                "first_name": "Weak",
+                "last_name": "Classes",
+                "password": "onlylowercaseletters",
+                "employee_code": "PW002",
+                "department": "Physics",
+            },
+            format="json",
+        )
+        self.assertEqual(weak_classes.status_code, 400)
+        self.assertIn("password", weak_classes.data)
+
+        similar_res = self.client.post(
+            "/api/auth/register/",
+            {
+                "username": "ScholarAlpha99",
+                "email": "scholar.alpha@example.edu",
+                "first_name": "Scholar",
+                "last_name": "Alpha",
+                "password": "ScholarAlpha99!",
+                "employee_code": "PW003",
+                "department": "Physics",
+            },
+            format="json",
+        )
+        self.assertEqual(similar_res.status_code, 400)
+        self.assertIn("password", similar_res.data)
+
+    @override_settings(CORS_ALLOWED_ORIGINS=["http://localhost:5173", "http://127.0.0.1:5173"])
+    def test_registration_cors_allows_configured_frontend_origin(self):
+        preflight = self.client.options(
+            "/api/auth/register/",
+            HTTP_ORIGIN="http://localhost:5173",
+            HTTP_ACCESS_CONTROL_REQUEST_METHOD="POST",
+            HTTP_ACCESS_CONTROL_REQUEST_HEADERS="content-type",
+        )
+        self.assertIn(preflight.status_code, (200, 204))
+        self.assertEqual(
+            preflight.headers.get("Access-Control-Allow-Origin"),
+            "http://localhost:5173",
+        )
+
+        post_res = self.client.post(
+            "/api/auth/register/",
+            {
+                "username": "cors_faculty",
+                "email": "cors_faculty@example.edu",
+                "first_name": "Cors",
+                "last_name": "Tester",
+                "password": "CorsStrongPass123!",
+                "employee_code": "CORS01",
+                "department": "Physics",
+            },
+            format="json",
+            HTTP_ORIGIN="http://localhost:5173",
+        )
+        self.assertEqual(post_res.status_code, 201)
+        self.assertEqual(
+            post_res.headers.get("Access-Control-Allow-Origin"),
+            "http://localhost:5173",
+        )
 
 
 class GoogleSSOWorkflowTests(APITestCase):
