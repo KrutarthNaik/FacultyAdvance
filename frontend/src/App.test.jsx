@@ -1181,25 +1181,70 @@ describe('sign-in experience', () => {
       ),
     )
 
-    // 1. Admin adds EXTRA, tests malformed JSON rejection, and approves policy on /criteria
+    // 1. Admin views active period summary & lifecycle indicators, adds EXTRA, catches malformed JSON, confirms & approves
     localStorage.setItem('access_token', 'admin-token')
     window.history.replaceState({}, '', '/criteria')
+    let policyList = [
+      {
+        id: 6,
+        period: 8,
+        period_name: 'Academic Year 2028-29',
+        period_is_active: true,
+        version: 1,
+        status: 'APPROVED',
+        is_active: true,
+        activated_at: '2026-04-01T10:00:00Z',
+        approved_by: 1,
+        approved_by_name: 'University Admin',
+        lifecycle_status: 'ACTIVE',
+        rules: baseRules,
+      },
+      {
+        id: 7,
+        period: 8,
+        period_name: 'Academic Year 2028-29',
+        period_is_active: true,
+        version: 2,
+        status: 'DRAFT',
+        is_active: false,
+        lifecycle_status: 'DRAFT',
+        rules: baseRules,
+      },
+    ]
     api.get.mockImplementation((url) => {
       if (url === 'auth/me/') return Promise.resolve({ data: { id: 1, username: 'admin', role: 'ADMIN' } })
       if (url === 'notifications/') return Promise.resolve({ data: { count: 0, unread_count: 0, results: [] } })
-      if (url === 'periods/') return Promise.resolve({ data: { results: [{ id: 8, name: 'Academic Year 2028-29', is_active: true }] } })
-      if (url === 'policies/') {
+      if (url === 'periods/') {
         return Promise.resolve({
-          data: { results: [{ id: 7, period: 8, version: 2, status: 'DRAFT', rules: baseRules }] },
+          data: { results: [{ id: 8, name: 'Academic Year 2028-29', start_date: '2028-04-01', end_date: '2029-03-31', is_active: true }] },
         })
+      }
+      if (url === 'policies/') {
+        return Promise.resolve({ data: { results: policyList } })
       }
       return Promise.reject(new Error(`Unexpected GET ${url}`))
     })
     api.post.mockImplementation((url, payload) => {
       if (url === 'policies/7/approve/') {
-        return Promise.resolve({
-          data: { id: 7, period: 8, version: 2, status: 'APPROVED', approved_by: 1, rules: payload.rules },
-        })
+        const updatedV2 = {
+          id: 7,
+          period: 8,
+          period_name: 'Academic Year 2028-29',
+          period_is_active: true,
+          version: 2,
+          status: 'APPROVED',
+          is_active: true,
+          activated_at: '2026-04-02T10:00:00Z',
+          approved_by: 1,
+          approved_by_name: 'University Admin',
+          lifecycle_status: 'ACTIVE',
+          rules: payload.rules,
+        }
+        policyList = [
+          { ...policyList[0], is_active: false, superseded_at: '2026-04-02T10:00:00Z', lifecycle_status: 'SUPERSEDED' },
+          updatedV2,
+        ]
+        return Promise.resolve({ data: updatedV2 })
       }
       return Promise.reject(new Error(`Unexpected POST ${url}`))
     })
@@ -1207,28 +1252,37 @@ describe('sign-in experience', () => {
     const user = userEvent.setup()
     const { unmount } = render(<BrowserRouter><App /></BrowserRouter>)
 
-    await user.click(await screen.findByRole('button', { name: 'View / edit' }))
+    expect(await screen.findByText('Current active period')).toBeVisible()
+    expect(screen.getByText('Version 1')).toBeVisible()
+    expect(screen.getByText('Active')).toBeVisible()
+
+    await user.click(screen.getByRole('button', { name: 'View / edit' }))
     await user.type(screen.getByLabelText('Custom category code'), 'EXTRA')
     await user.type(screen.getByLabelText('Custom category label'), 'Extra Contribution')
     await user.click(screen.getByRole('button', { name: 'Add custom category' }))
     expect(await screen.findByText(/Added custom category "EXTRA"/i)).toBeVisible()
 
-    // Malformed JSON shows validation alert instead of calling approve endpoint
+    // Malformed JSON shows validation alert instead of opening confirmation or calling approve endpoint
     const textarea = screen.getByLabelText('Policy rules (JSON)')
     fireEvent.change(textarea, { target: { value: '{malformed json' } })
     await user.click(screen.getByRole('button', { name: 'Approve & lock' }))
     expect(await screen.findByRole('alert')).toHaveTextContent('Policy rules must be valid JSON.')
     expect(api.post).not.toHaveBeenCalled()
 
-    // Valid JSON with EXTRA approves cleanly
+    // Valid JSON with EXTRA opens confirmation modal and activates v2 while superseding v1
     const validRules = {
       ...baseRules,
       EXTRA: { label: 'Extra Contribution', points_per_item: 4, max_points: 8, is_enabled: true },
     }
     fireEvent.change(textarea, { target: { value: JSON.stringify(validRules, null, 2) } })
     await user.click(screen.getByRole('button', { name: 'Approve & lock' }))
-    expect(await screen.findByText('Policy approved and locked for this appraisal version.')).toBeVisible()
+    expect(await screen.findByText(/Approving this policy will make it effective for the current appraisal period and supersede the previously active policy/i)).toBeVisible()
+    await user.click(screen.getByRole('button', { name: 'Confirm approval' }))
+    expect(await screen.findByText(/Policy Version 2 approved, locked, and activated for Academic Year 2028-29/i)).toBeVisible()
     expect(api.post).toHaveBeenCalledWith('policies/7/approve/', { rules: validRules })
+    expect(await screen.findByText('Approved / Superseded')).toBeVisible()
+    expect(screen.queryByRole('button', { name: 'Approve & lock' })).not.toBeInTheDocument()
+    expect(screen.getByLabelText('Policy rules (JSON)')).toHaveAttribute('readonly')
     unmount()
 
     // 2. Faculty sees dynamic EXTRA option in Activities category selector

@@ -4,6 +4,7 @@ from django.urls import reverse
 from urllib.parse import urlparse, parse_qs
 from rest_framework import serializers
 from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db.models import Max
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 from .models import (
     Activity,
@@ -20,6 +21,7 @@ from .models import (
     validate_category_code,
     validate_policy_rules,
 )
+from .services import get_active_appraisal_period, get_policy_lifecycle
 
 User = get_user_model()
 
@@ -501,12 +503,74 @@ class CriterionSerializer(serializers.ModelSerializer):
             ) from error
 
 class AppraisalPolicySerializer(serializers.ModelSerializer):
+    period = serializers.PrimaryKeyRelatedField(
+        queryset=AppraisalPeriod.objects.all(), required=False
+    )
+    version = serializers.IntegerField(min_value=1, required=False)
     rules = serializers.JSONField(required=False)
+    period_name = serializers.CharField(source="period.name", read_only=True)
+    period_is_active = serializers.BooleanField(source="period.is_active", read_only=True)
+    approved_by_name = serializers.SerializerMethodField()
+    lifecycle_status = serializers.SerializerMethodField()
+    lifecycle_label = serializers.SerializerMethodField()
 
     class Meta:
         model = AppraisalPolicy
-        fields = ["id", "period", "version", "rules", "status", "approved_by", "approved_at", "created_at"]
-        read_only_fields = ["id", "status", "approved_by", "approved_at", "created_at"]
+        fields = [
+            "id",
+            "period",
+            "period_name",
+            "period_is_active",
+            "version",
+            "rules",
+            "status",
+            "is_active",
+            "activated_at",
+            "superseded_at",
+            "superseded_by",
+            "approved_by",
+            "approved_by_name",
+            "approved_at",
+            "lifecycle_status",
+            "lifecycle_label",
+            "created_at",
+        ]
+        read_only_fields = [
+            "id",
+            "period_name",
+            "period_is_active",
+            "status",
+            "is_active",
+            "activated_at",
+            "superseded_at",
+            "superseded_by",
+            "approved_by",
+            "approved_by_name",
+            "approved_at",
+            "lifecycle_status",
+            "lifecycle_label",
+            "created_at",
+        ]
+        validators = []
+
+    def _active_period(self):
+        if "active_period" not in self.context:
+            try:
+                self.context["active_period"] = get_active_appraisal_period()
+            except DjangoValidationError:
+                self.context["active_period"] = None
+        return self.context["active_period"]
+
+    def get_approved_by_name(self, obj):
+        if not obj.approved_by_id or not obj.approved_by:
+            return None
+        return obj.approved_by.get_full_name() or obj.approved_by.username
+
+    def get_lifecycle_status(self, obj):
+        return get_policy_lifecycle(obj, active_period=self._active_period())[0]
+
+    def get_lifecycle_label(self, obj):
+        return get_policy_lifecycle(obj, active_period=self._active_period())[1]
 
     def validate_rules(self, value):
         try:
@@ -515,6 +579,40 @@ class AppraisalPolicySerializer(serializers.ModelSerializer):
             detail = error.message_dict.get("rules") if hasattr(error, "message_dict") else error.messages
             raise serializers.ValidationError(detail) from error
         return value
+
+    def validate(self, attrs):
+        if self.instance is None:
+            period = attrs.get("period")
+            if period is None:
+                try:
+                    period = get_active_appraisal_period()
+                except DjangoValidationError as error:
+                    raise serializers.ValidationError({"period": error.messages[0]}) from error
+                if period is None:
+                    raise serializers.ValidationError(
+                        {"period": "No active appraisal period is configured. Activate an appraisal period before creating a policy draft."}
+                    )
+                attrs["period"] = period
+            if attrs.get("version") is None:
+                max_version = period.policies.aggregate(max_v=Max("version"))["max_v"] or 0
+                attrs["version"] = max_version + 1
+        elif "period" in attrs and attrs["period"] != self.instance.period:
+            raise serializers.ValidationError(
+                {"period": "Cannot transfer an existing policy draft to another appraisal period."}
+            )
+        period_check = attrs.get("period", getattr(self.instance, "period", None))
+        version_check = attrs.get("version", getattr(self.instance, "version", None))
+        if period_check is not None and version_check is not None:
+            conflict_qs = AppraisalPolicy.objects.filter(
+                period=period_check, version=version_check
+            )
+            if self.instance is not None:
+                conflict_qs = conflict_qs.exclude(pk=self.instance.pk)
+            if conflict_qs.exists():
+                raise serializers.ValidationError(
+                    "A policy with this appraisal period and version already exists."
+                )
+        return attrs
 
     def create(self, validated_data):
         try:

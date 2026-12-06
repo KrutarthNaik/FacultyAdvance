@@ -534,6 +534,16 @@ class AppraisalPolicy(models.Model):
     version = models.PositiveIntegerField(default=1)
     rules = models.JSONField(default=dict, blank=True)
     status = models.CharField(max_length=12, choices=Status.choices, default=Status.DRAFT)
+    is_active = models.BooleanField(default=False)
+    activated_at = models.DateTimeField(null=True, blank=True)
+    superseded_at = models.DateTimeField(null=True, blank=True)
+    superseded_by = models.ForeignKey(
+        "self",
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="superseded_policies",
+    )
     approved_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         null=True,
@@ -549,7 +559,12 @@ class AppraisalPolicy(models.Model):
         constraints = [
             models.UniqueConstraint(
                 fields=["period", "version"], name="unique_period_policy_version"
-            )
+            ),
+            models.UniqueConstraint(
+                fields=["period"],
+                condition=models.Q(is_active=True),
+                name="unique_active_policy_per_period",
+            ),
         ]
 
     def clean(self):

@@ -1008,6 +1008,205 @@ class PolicyApiTests(APITestCase):
         self.assertEqual(draft.status, AppraisalPolicy.Status.DRAFT)
         self.assertIsNone(draft.approved_at)
 
+    def test_automatic_policy_activation_supersedes_previous_recalculates_editable_and_rolls_back(self):
+        from django.db import IntegrityError
+
+        base_rules = {
+            cat: {"points_per_item": 5, "max_points": 20, "is_enabled": True}
+            for cat, _ in Activity.Category.choices
+        }
+
+        # 1. Draft created without explicit period automatically binds to active period and increments version
+        auto_v1 = self.client.post("/api/policies/", {"rules": base_rules}, format="json")
+        self.assertEqual(auto_v1.status_code, 201)
+        self.assertEqual(auto_v1.data["period"], self.period.pk)
+        self.assertEqual(auto_v1.data["version"], 1)
+        self.assertEqual(auto_v1.data["lifecycle_status"], "DRAFT")
+
+        # 2. Approving v1 automatically activates it for the active period
+        act_v1 = self.client.post(f"/api/policies/{auto_v1.data['id']}/approve/")
+        self.assertEqual(act_v1.status_code, 200)
+        self.assertTrue(act_v1.data["is_active"])
+        self.assertIsNotNone(act_v1.data["activated_at"])
+        self.assertEqual(act_v1.data["approved_by"], self.admin.pk)
+        self.assertEqual(act_v1.data["lifecycle_status"], "ACTIVE")
+
+        # Prepare submitted/locked faculty + editable (REVISION) faculty + unsubmitted draft faculty
+        submitted_faculty = User.objects.create_user(
+            username="auto_sub_fac",
+            password="Password-123!",
+            role=User.Role.FACULTY,
+            department="Physics",
+            employee_code="ASF001",
+            email_verified=True,
+        )
+        revision_faculty = User.objects.create_user(
+            username="auto_rev_fac",
+            password="Password-123!",
+            role=User.Role.FACULTY,
+            department="Physics",
+            employee_code="ARF001",
+            email_verified=True,
+        )
+        hod = User.objects.create_user(
+            username="auto_hod",
+            password="Password-123!",
+            role=User.Role.HOD,
+            department="Physics",
+            employee_code="AHOD01",
+            email_verified=True,
+        )
+        for fac in (submitted_faculty, revision_faculty):
+            Activity.objects.create(
+                faculty=fac,
+                category=Activity.Category.PUBLICATION,
+                title="Verified Paper",
+                activity_date=date(2026, 6, 1),
+                verification_status=Activity.Verification.VERIFIED,
+            )
+
+        self.client.force_authenticate(submitted_faculty)
+        submitted_res = self.client.post(
+            "/api/submissions/submit/",
+            {"faculty_statement": "Locked under v1"},
+            format="json",
+        )
+        self.assertEqual(submitted_res.status_code, 201)
+        self.assertEqual(submitted_res.data["score_snapshot"]["total_score"], "5")
+
+        self.client.force_authenticate(revision_faculty)
+        rev_res = self.client.post(
+            "/api/submissions/submit/",
+            {"faculty_statement": "Will be editable"},
+            format="json",
+        )
+        self.assertEqual(rev_res.status_code, 201)
+        self.client.force_authenticate(hod)
+        self.client.post(
+            f"/api/submissions/{rev_res.data['id']}/review/",
+            {"decision": "REVISION", "comments": "Needs update"},
+            format="json",
+        )
+
+        # 3. Approve v2 (higher PUBLICATION points): activates v2, supersedes v1, updates editable, preserves submitted
+        self.client.force_authenticate(self.admin)
+        v2_rules = {
+            **base_rules,
+            "PUBLICATION": {"points_per_item": 15, "max_points": 30, "is_enabled": True},
+            "EXTRA": {"label": "Extra Merit", "points_per_item": 4, "max_points": 8, "is_enabled": True},
+        }
+        auto_v2 = self.client.post("/api/policies/", {"rules": v2_rules}, format="json")
+        self.assertEqual(auto_v2.status_code, 201)
+        self.assertEqual(auto_v2.data["version"], 2)
+
+        act_v2 = self.client.post(f"/api/policies/{auto_v2.data['id']}/approve/")
+        self.assertEqual(act_v2.status_code, 200)
+        self.assertTrue(act_v2.data["is_active"])
+        self.assertEqual(act_v2.data["lifecycle_status"], "ACTIVE")
+
+        v1_obj = AppraisalPolicy.objects.get(pk=auto_v1.data["id"])
+        v2_obj = AppraisalPolicy.objects.get(pk=auto_v2.data["id"])
+        self.assertFalse(v1_obj.is_active)
+        self.assertIsNotNone(v1_obj.superseded_at)
+        self.assertEqual(v1_obj.superseded_by_id, v2_obj.pk)
+        self.assertEqual(v1_obj.status, AppraisalPolicy.Status.APPROVED)
+        self.assertEqual(
+            AppraisalPolicy.objects.filter(period=self.period, is_active=True).count(),
+            1,
+        )
+
+        # Model & DB unique constraint enforce at most one active policy per period
+        with self.assertRaises(ValidationError):
+            AppraisalPolicy.objects.create(
+                period=self.period,
+                version=99,
+                rules=base_rules,
+                status=AppraisalPolicy.Status.APPROVED,
+                is_active=True,
+                approved_by=self.admin,
+                approved_at=timezone.now(),
+            )
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            AppraisalPolicy.objects.bulk_create(
+                [
+                    AppraisalPolicy(
+                        period=self.period,
+                        version=99,
+                        rules=base_rules,
+                        status=AppraisalPolicy.Status.APPROVED,
+                        is_active=True,
+                        approved_by=self.admin,
+                        approved_at=timezone.now(),
+                    )
+                ]
+            )
+
+        # Editable (REVISION) appraisal recalculated to v2 (15 pts), historical submitted stayed at v1 (5 pts)
+        locked_sub = AppraisalSubmission.objects.get(pk=submitted_res.data["id"])
+        editable_sub = AppraisalSubmission.objects.get(pk=rev_res.data["id"])
+        self.assertEqual(locked_sub.policy_id, v1_obj.pk)
+        self.assertEqual(str(locked_sub.total_score), "5.00")
+        self.assertEqual(locked_sub.score_snapshot["total_score"], "5")
+        self.assertEqual(editable_sub.policy_id, v2_obj.pk)
+        self.assertEqual(str(editable_sub.total_score), "15.00")
+
+        # Repeated/concurrent second approval fails cleanly with 400
+        self.assertEqual(self.client.post(f"/api/policies/{v2_obj.pk}/approve/").status_code, 400)
+
+        # 4. Future-period policy does not replace active period's effective policy and is SCHEDULED
+        future_period = AppraisalPeriod.objects.create(
+            name="Future Period 2027-28",
+            start_date=date(2027, 1, 1),
+            end_date=date(2027, 12, 31),
+            is_active=False,
+        )
+        future_draft = self.client.post(
+            "/api/policies/",
+            {"period": future_period.pk, "rules": base_rules},
+            format="json",
+        )
+        self.assertEqual(future_draft.status_code, 201)
+        future_approved = self.client.post(f"/api/policies/{future_draft.data['id']}/approve/")
+        self.assertEqual(future_approved.status_code, 200)
+        self.assertEqual(future_approved.data["lifecycle_status"], "SCHEDULED")
+        self.assertIsNone(future_approved.data["activated_at"])
+        v2_obj.refresh_from_db()
+        self.assertTrue(v2_obj.is_active)
+
+        # 5. Cannot transfer an existing draft across periods
+        v3_draft = self.client.post("/api/policies/", {"rules": v2_rules}, format="json")
+        self.assertEqual(v3_draft.status_code, 201)
+        transfer_attempt = self.client.patch(
+            f"/api/policies/{v3_draft.data['id']}/",
+            {"period": future_period.pk},
+            format="json",
+        )
+        self.assertEqual(transfer_attempt.status_code, 400)
+        self.assertIn("period", transfer_attempt.data)
+
+        # 6. Transaction rollback on failure inside approval leaves v2_obj active and v3_draft as DRAFT
+        with patch(
+            "core.services.recalculate_editable_submissions_for_period",
+            side_effect=RuntimeError("simulated db error"),
+        ):
+            with self.assertRaises(RuntimeError):
+                self.client.post(f"/api/policies/{v3_draft.data['id']}/approve/")
+        v2_obj.refresh_from_db()
+        v3_obj = AppraisalPolicy.objects.get(pk=v3_draft.data["id"])
+        self.assertTrue(v2_obj.is_active)
+        self.assertIsNone(v2_obj.superseded_at)
+        self.assertEqual(v3_obj.status, AppraisalPolicy.Status.DRAFT)
+        self.assertFalse(v3_obj.is_active)
+
+        # 7. Missing active period rejects draft auto-association and non-future approval with 400
+        self.period.is_active = False
+        AppraisalPeriod.objects.filter(pk=self.period.pk).update(is_active=False)
+        no_active_draft = self.client.post("/api/policies/", {"rules": base_rules}, format="json")
+        self.assertEqual(no_active_draft.status_code, 400)
+        self.assertIn("period", no_active_draft.data)
+        no_active_approve = self.client.post(f"/api/policies/{v3_draft.data['id']}/approve/")
+        self.assertEqual(no_active_approve.status_code, 400)
+
 class DataRetentionTests(TestCase):
     @override_settings(NOTIFICATION_RETENTION_DAYS=30)
     def test_retention_command_is_dry_run_unless_explicitly_applied(self):

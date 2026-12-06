@@ -42,6 +42,7 @@ from .models import Activity, EvidenceDocument, AppraisalPeriod, AppraisalSubmis
 from .serializers import RegisterSerializer, UserSerializer, ActivitySerializer, EvidenceSerializer, PeriodSerializer, SubmissionSerializer, ReviewSerializer, NotificationSerializer, CriterionSerializer, AppraisalPolicySerializer, StrongTokenObtainPairSerializer
 from .permissions import IsReviewerOrAdmin, IsAdminRole, IsActivityOwnerOrAdmin
 from .services import (
+    approve_and_activate_policy,
     build_institutional_analytics,
     build_rules_from_criteria,
     calculate_appraisal,
@@ -1189,16 +1190,17 @@ class CriterionViewSet(ModelViewSet):
         next_version = (period.policies.aggregate(max_v=Max("version"))["max_v"] or 0) + 1
         try:
             with transaction.atomic():
-                policy = AppraisalPolicy(
+                draft = AppraisalPolicy(
                     period=period,
                     version=next_version,
                     rules=rules,
-                    status=AppraisalPolicy.Status.APPROVED,
-                    approved_by=request.user,
-                    approved_at=timezone.now(),
+                    status=AppraisalPolicy.Status.DRAFT,
                 )
-                policy.save()
-                recalculate_editable_submissions_for_period(period)
+                draft.save()
+                policy = approve_and_activate_policy(
+                    policy_id=draft.pk,
+                    actor=request.user,
+                )
                 record_audit_event(
                     actor=request.user,
                     event_type="appraisal_criteria_published",
@@ -1241,29 +1243,23 @@ class AppraisalPolicyViewSet(ModelViewSet):
     @action(detail=True, methods=["post"])
     def approve(self, request, pk=None):
         policy_obj = self.get_object()
+        submitted_rules = request.data.get("rules") if "rules" in request.data else None
         try:
-            with transaction.atomic():
-                policy = AppraisalPolicy.objects.select_for_update().get(pk=policy_obj.pk)
-                if policy.status != AppraisalPolicy.Status.DRAFT:
-                    return Response({"detail": "Only draft policies can be approved."}, status=status.HTTP_400_BAD_REQUEST)
-                if "rules" in request.data:
-                    validate_policy_rules(request.data.get("rules"), require_all_predefined=False)
-                    policy.rules = request.data.get("rules")
-                policy.status = AppraisalPolicy.Status.APPROVED
-                policy.approved_by = request.user
-                policy.approved_at = timezone.now()
-                policy.save()
-                recalculate_editable_submissions_for_period(policy.period)
-                record_audit_event(
-                    actor=request.user,
-                    event_type="appraisal_policy_approved",
-                    instance=policy,
-                    details={"period_id": policy.period_id, "version": policy.version},
-                )
+            policy = approve_and_activate_policy(
+                policy_id=policy_obj.pk,
+                actor=request.user,
+                rules=submitted_rules,
+            )
         except DjangoValidationError as error:
             if hasattr(error, "message_dict"):
                 return Response(error.message_dict, status=status.HTTP_400_BAD_REQUEST)
-            return Response({"detail": error.messages[0]}, status=status.HTTP_400_BAD_REQUEST)
+            msg = error.messages[0]
+            err_status = (
+                status.HTTP_409_CONFLICT
+                if "Multiple active appraisal periods" in msg
+                else status.HTTP_400_BAD_REQUEST
+            )
+            return Response({"detail": msg}, status=err_status)
         return Response(self.get_serializer(policy).data)
 
 def _sanitize_csv_cell(value):

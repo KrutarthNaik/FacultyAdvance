@@ -11,6 +11,7 @@ from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.serializers.json import DjangoJSONEncoder
 from django.db import connection, transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from .models import (
@@ -24,6 +25,7 @@ from .models import (
     AuditEvent,
     PREDEFINED_CATEGORY_LABELS,
     format_category_label,
+    validate_policy_rules,
 )
 
 
@@ -138,13 +140,153 @@ def get_active_appraisal_period():
 def get_approved_policy(period):
     if period is None:
         return None
-    return (
+    active = (
         AppraisalPolicy.objects.filter(
-            period=period, status=AppraisalPolicy.Status.APPROVED
+            period=period,
+            status=AppraisalPolicy.Status.APPROVED,
+            is_active=True,
         )
         .order_by("-version")
         .first()
     )
+    if active is not None:
+        return active
+    return (
+        AppraisalPolicy.objects.filter(
+            period=period,
+            status=AppraisalPolicy.Status.APPROVED,
+            superseded_at__isnull=True,
+        )
+        .order_by("-version")
+        .first()
+    )
+
+
+def get_policy_lifecycle(policy, active_period=None):
+    """Return (code, label) describing a policy's lifecycle state."""
+    if policy.status == AppraisalPolicy.Status.DRAFT:
+        return "DRAFT", "Draft"
+    if policy.status == AppraisalPolicy.Status.RETIRED:
+        return "RETIRED", "Retired"
+    if policy.superseded_at is not None:
+        return "SUPERSEDED", "Approved / Superseded"
+    period = policy.period
+    if period is not None and period.is_active:
+        if policy.is_active:
+            return "ACTIVE", "Active"
+        other_active = (
+            AppraisalPolicy.objects.filter(
+                period=period,
+                status=AppraisalPolicy.Status.APPROVED,
+            )
+            .exclude(pk=policy.pk)
+            .filter(Q(is_active=True) | Q(version__gt=policy.version))
+            .exists()
+        )
+        return ("SUPERSEDED", "Approved / Superseded") if other_active else ("ACTIVE", "Active")
+    if (
+        active_period is not None
+        and period is not None
+        and period.start_date > active_period.start_date
+        and policy.is_active
+    ):
+        return "SCHEDULED", "Scheduled"
+    if policy.is_active:
+        return "APPROVED", "Approved"
+    has_newer_for_period = (
+        AppraisalPolicy.objects.filter(
+            period=period,
+            status=AppraisalPolicy.Status.APPROVED,
+        )
+        .exclude(pk=policy.pk)
+        .filter(Q(is_active=True) | Q(version__gt=policy.version))
+        .exists()
+    )
+    return ("SUPERSEDED", "Approved / Superseded") if has_newer_for_period else ("APPROVED", "Approved")
+
+
+@transaction.atomic
+def approve_and_activate_policy(*, policy_id, actor, rules=None):
+    """
+    Atomically validates, approves, locks, and activates an appraisal policy.
+    Policies for the current active period become active immediately and supersede
+    prior active/approved policies for that period without altering submitted scores.
+    Future-period policies remain scheduled for their period without replacing the current active policy.
+    """
+    policy = (
+        AppraisalPolicy.objects.select_for_update()
+        .select_related("period")
+        .get(pk=policy_id)
+    )
+    period = AppraisalPeriod.objects.select_for_update().get(pk=policy.period_id)
+
+    if policy.status != AppraisalPolicy.Status.DRAFT:
+        raise ValidationError("Only draft policies can be approved.")
+
+    active_period = get_active_appraisal_period()
+    if active_period is None and not period.is_active:
+        raise ValidationError(
+            "No active appraisal period is configured. Activate an appraisal period before approving a policy."
+        )
+
+    is_current_active_period = bool(
+        (active_period is not None and period.pk == active_period.pk) or period.is_active
+    )
+    is_future_period = bool(
+        active_period is not None
+        and period.pk != active_period.pk
+        and period.start_date > active_period.start_date
+    )
+
+    if not is_current_active_period and not is_future_period and active_period is not None:
+        raise ValidationError(
+            f'Policy belongs to past period "{period.name}" and cannot replace the current active period "{active_period.name}".'
+        )
+
+    if rules is not None:
+        validate_policy_rules(rules, require_all_predefined=False)
+        policy.rules = rules
+
+    now = timezone.now()
+    prev_ids = list(
+        AppraisalPolicy.objects.select_for_update()
+        .filter(period=period, status=AppraisalPolicy.Status.APPROVED)
+        .exclude(pk=policy.pk)
+        .filter(Q(is_active=True) | Q(superseded_at__isnull=True))
+        .values_list("pk", flat=True)
+    )
+    if prev_ids:
+        AppraisalPolicy.objects.filter(pk__in=prev_ids).update(
+            is_active=False,
+            superseded_at=now,
+        )
+
+    policy.status = AppraisalPolicy.Status.APPROVED
+    policy.approved_by = actor
+    policy.approved_at = now
+    policy.is_active = True
+    policy.activated_at = now if is_current_active_period else None
+    policy.save()
+
+    if prev_ids:
+        AppraisalPolicy.objects.filter(pk__in=prev_ids).update(superseded_by=policy)
+
+    if is_current_active_period:
+        recalculate_editable_submissions_for_period(period)
+
+    record_audit_event(
+        actor=actor,
+        event_type="appraisal_policy_approved",
+        instance=policy,
+        details={
+            "period_id": policy.period_id,
+            "version": policy.version,
+            "activated": is_current_active_period,
+            "scheduled": is_future_period,
+            "superseded_policy_ids": prev_ids,
+        },
+    )
+    return policy
 
 
 def _fmt_score_decimal(value):
