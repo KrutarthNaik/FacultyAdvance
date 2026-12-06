@@ -16,6 +16,9 @@ from .models import (
     AppraisalCriterion,
     AppraisalPolicy,
     ActivityRevision,
+    PREDEFINED_CATEGORY_LABELS,
+    validate_category_code,
+    validate_policy_rules,
 )
 
 User = get_user_model()
@@ -352,13 +355,33 @@ class ActivityRevisionSerializer(serializers.ModelSerializer):
 class ActivitySerializer(serializers.ModelSerializer):
     evidence = EvidenceSerializer(many=True, read_only=True)
     faculty_name = serializers.CharField(source="faculty.get_full_name", read_only=True)
-    category_label = serializers.CharField(source="get_category_display", read_only=True)
+    category_label = serializers.SerializerMethodField()
     is_locked = serializers.BooleanField(read_only=True)
 
     class Meta:
         model = Activity
         fields = ["id", "faculty", "faculty_name", "category", "category_label", "title", "description", "activity_date", "end_date", "organizer", "role_or_level", "authors", "journal_or_venue", "doi", "amount", "source", "verification_status", "reviewer_note", "evidence", "is_locked", "created_at"]
         read_only_fields = ["faculty", "verification_status", "reviewer_note", "source", "is_locked", "created_at"]
+
+    def get_category_label(self, obj):
+        return obj.get_category_display()
+
+    def validate_category(self, value):
+        code = (value or "").strip()
+        try:
+            validate_category_code(code)
+        except DjangoValidationError as error:
+            raise serializers.ValidationError(error.messages) from error
+        if code in PREDEFINED_CATEGORY_LABELS:
+            return code
+        if AppraisalCriterion.objects.filter(category=code).exists():
+            return code
+        for policy in AppraisalPolicy.objects.filter(status=AppraisalPolicy.Status.APPROVED):
+            if isinstance(policy.rules, dict) and code in policy.rules:
+                return code
+        raise serializers.ValidationError(
+            f"Unknown or unconfigured activity category '{code}'. Configure it in an appraisal policy or criteria first."
+        )
 
 class PeriodSerializer(serializers.ModelSerializer):
     is_active = serializers.BooleanField(required=False, default=False)
@@ -404,6 +427,7 @@ class CriterionSerializer(serializers.ModelSerializer):
         fields = [
             "id",
             "category",
+            "label",
             "category_label",
             "points_per_item",
             "max_points",
@@ -411,6 +435,22 @@ class CriterionSerializer(serializers.ModelSerializer):
             "is_enabled",
         ]
         read_only_fields = ["id", "category_label"]
+        extra_kwargs = {
+            "category": {"validators": []},
+        }
+
+    def validate_category(self, value):
+        code = (value or "").strip()
+        try:
+            validate_category_code(code)
+        except DjangoValidationError as error:
+            raise serializers.ValidationError(error.messages) from error
+        qs = AppraisalCriterion.objects.filter(category__iexact=code)
+        if self.instance is not None:
+            qs = qs.exclude(pk=self.instance.pk)
+        if qs.exists():
+            raise serializers.ValidationError("An appraisal criterion with this category identifier already exists.")
+        return code
 
     def validate(self, attrs):
         points = attrs.get(
@@ -467,6 +507,14 @@ class AppraisalPolicySerializer(serializers.ModelSerializer):
         model = AppraisalPolicy
         fields = ["id", "period", "version", "rules", "status", "approved_by", "approved_at", "created_at"]
         read_only_fields = ["id", "status", "approved_by", "approved_at", "created_at"]
+
+    def validate_rules(self, value):
+        try:
+            validate_policy_rules(value, require_all_predefined=False)
+        except DjangoValidationError as error:
+            detail = error.message_dict.get("rules") if hasattr(error, "message_dict") else error.messages
+            raise serializers.ValidationError(detail) from error
+        return value
 
     def create(self, validated_data):
         try:

@@ -22,6 +22,8 @@ from .models import (
     AppraisalSubmission,
     AppraisalSubmissionSnapshot,
     AuditEvent,
+    PREDEFINED_CATEGORY_LABELS,
+    format_category_label,
 )
 
 
@@ -152,14 +154,63 @@ def _fmt_score_decimal(value):
     return format(dec.normalize(), "f")
 
 
+def get_available_categories(period=None, policy=None):
+    """Return ordered predefined categories followed by configured custom categories."""
+    categories = [
+        {"category": code, "label": label, "is_custom": False}
+        for code, label in Activity.Category.choices
+    ]
+    custom_labels = {}
+
+    for criterion in AppraisalCriterion.objects.all().order_by("category"):
+        if criterion.category not in PREDEFINED_CATEGORY_LABELS:
+            custom_labels[criterion.category] = format_category_label(
+                criterion.category, criterion.label
+            )
+
+    policy_candidates = []
+    if policy is not None:
+        policy_candidates.append(policy)
+    elif period is not None:
+        active_policy = get_approved_policy(period)
+        if active_policy is not None:
+            policy_candidates.append(active_policy)
+    else:
+        policy_candidates.extend(
+            AppraisalPolicy.objects.filter(status=AppraisalPolicy.Status.APPROVED).order_by(
+                "-approved_at", "-id"
+            )
+        )
+
+    for candidate in policy_candidates:
+        if not isinstance(getattr(candidate, "rules", None), dict):
+            continue
+        for code, rule in candidate.rules.items():
+            if code in PREDEFINED_CATEGORY_LABELS or not isinstance(rule, dict):
+                continue
+            label = format_category_label(code, rule.get("label"))
+            if code not in custom_labels or rule.get("label"):
+                custom_labels[code] = label
+
+    for code in sorted(custom_labels):
+        categories.append(
+            {"category": code, "label": custom_labels[code], "is_custom": True}
+        )
+    return categories
+
+
 def build_rules_from_criteria(criteria_qs=None):
     criteria = list(criteria_qs if criteria_qs is not None else AppraisalCriterion.objects.all())
     by_cat = {c.category: c for c in criteria}
+    ordered_codes = [category for category, _ in Activity.Category.choices]
+    for code in sorted(by_cat):
+        if code not in PREDEFINED_CATEGORY_LABELS:
+            ordered_codes.append(code)
     rules = {}
-    for category, _ in Activity.Category.choices:
+    for category in ordered_codes:
         item = by_cat.get(category)
         if item is None or not item.is_enabled:
-            rules[category] = {
+            rule = {
                 "points_per_item": 0,
                 "max_points": None,
                 "is_enabled": False if item is not None else True,
@@ -171,11 +222,14 @@ def build_rules_from_criteria(criteria_qs=None):
                 if item.max_points is None
                 else (float(item.max_points) if item.max_points % 1 else int(item.max_points))
             )
-            rules[category] = {
+            rule = {
                 "points_per_item": pts,
                 "max_points": cap,
                 "is_enabled": True,
             }
+        if item is not None and (item.label or category not in PREDEFINED_CATEGORY_LABELS):
+            rule["label"] = item.get_category_display()
+        rules[category] = rule
     return rules
 
 
@@ -200,14 +254,32 @@ def calculate_appraisal(faculty, period=None, policy=None):
             activity_date__gte=period.start_date,
             activity_date__lte=period.end_date,
         )
+
+    ordered_categories = list(Activity.Category.choices)
+    seen_codes = {code for code, _ in ordered_categories}
+    if policy is not None and isinstance(policy.rules, dict):
+        for code, rule in policy.rules.items():
+            if code not in seen_codes and isinstance(rule, dict):
+                ordered_categories.append((code, format_category_label(code, rule.get("label"))))
+                seen_codes.add(code)
+    elif using_criteria_fallback:
+        for code in sorted(criteria_by_cat):
+            if code not in seen_codes:
+                crit = criteria_by_cat[code]
+                ordered_categories.append((code, crit.get_category_display()))
+                seen_codes.add(code)
+
     rows = []
     total = Decimal("0")
-    for category, label in Activity.Category.choices:
+    for category, default_label in ordered_categories:
         count = activity_qs.filter(category=category).count()
+        label = default_label
         is_enabled = True
         cap_decimal = None
         if policy is not None:
-            rule = policy.rules.get(category, {})
+            rule = policy.rules.get(category, {}) if isinstance(policy.rules, dict) else {}
+            if isinstance(rule, dict) and rule.get("label"):
+                label = format_category_label(category, rule.get("label"))
             is_enabled = bool(rule.get("is_enabled", True))
             points = Decimal(str(rule.get("points_per_item", 0))) if is_enabled else Decimal("0")
             cap = rule.get("max_points")
@@ -219,6 +291,7 @@ def calculate_appraisal(faculty, period=None, policy=None):
                 is_enabled = False if crit is not None else True
                 points = Decimal("0")
             else:
+                label = crit.get_category_display()
                 points = Decimal(str(crit.points_per_item))
                 if crit.max_points is not None:
                     cap_decimal = Decimal(str(crit.max_points))
@@ -621,8 +694,16 @@ def build_institutional_analytics(*, submissions_qs, faculty_qs):
         )
         for item in breakdown_rows:
             cat = item.get("category")
-            if cat not in cat_totals:
+            if not cat:
                 continue
+            if cat not in cat_totals:
+                cat_totals[cat] = {
+                    "category": cat,
+                    "label": item.get("label") or format_category_label(cat),
+                    "verified_count": 0,
+                    "points_dec": Decimal("0"),
+                    "contributing_submissions": 0,
+                }
             v_cnt = int(item.get("verified_count") or 0)
             pts = Decimal(str(item.get("subtotal") or 0))
             cat_totals[cat]["verified_count"] += v_cnt
@@ -632,7 +713,7 @@ def build_institutional_analytics(*, submissions_qs, faculty_qs):
 
     grand_cat_points = sum((v["points_dec"] for v in cat_totals.values()), Decimal("0"))
     category_breakdown = []
-    for cat, _ in Activity.Category.choices:
+    for cat in cat_totals:
         entry = cat_totals[cat]
         pts_dec = entry["points_dec"].quantize(Decimal("0.01"))
         share = (

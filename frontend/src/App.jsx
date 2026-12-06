@@ -87,34 +87,80 @@ const isCrossOriginApiBase = (rawBaseUrl) => {
   }
 }
 
+const registrationMetaFields = new Set([
+  'detail',
+  'code',
+  'retry_after',
+  'remaining_seconds',
+  'remaining_attempts',
+  'failed_attempts',
+  'max_attempts',
+  'cooldown_active',
+  'cooldown_seconds',
+])
+
 const formatValidationEntries = (data, labelMap = null) => {
   if (!data || typeof data !== 'object' || Array.isArray(data)) return ''
-  const messages = Object.entries(data).flatMap(([field, value]) => {
-    const items = (Array.isArray(value) ? value : [value])
-      .filter((message) => message !== null && message !== undefined && message !== '')
-      .map((message) => (typeof message === 'string' ? message.trim() : JSON.stringify(message)))
-      .filter(Boolean)
-    if (!items.length) return []
-    if (!labelMap) {
-      return items.map((message) => `${field}: ${message}`)
-    }
-    if (field === 'username' && items.some((msg) => /already exists|already taken/i.test(msg))) {
-      return [`Username unavailable: ${items.join(' ')}`]
-    }
-    if (field === 'email') {
-      const prefix = items.some((msg) => /already exists/i.test(msg)) ? 'Email already registered' : 'Invalid email'
-      return [`${prefix}: ${items.join(' ')}`]
-    }
-    if (field === 'password') {
-      return [`Invalid password: ${items.join(' ')}`]
-    }
-    if (field === 'non_field_errors') {
-      return items
-    }
-    const label = labelMap[field] || field.replace(/_/g, ' ')
-    return [`${label}: ${items.join(' ')}`]
-  })
+  const messages = Object.entries(data)
+    .filter(([field]) => !registrationMetaFields.has(field))
+    .flatMap(([field, value]) => {
+      const items = (Array.isArray(value) ? value : [value])
+        .filter((message) => message !== null && message !== undefined && message !== '')
+        .map((message) => (typeof message === 'string' ? message.trim() : JSON.stringify(message)))
+        .filter(Boolean)
+      if (!items.length) return []
+      if (!labelMap) {
+        return items.map((message) => `${field}: ${message}`)
+      }
+      if (field === 'username' && items.some((msg) => /already exists|already taken/i.test(msg))) {
+        return [`Username unavailable: ${items.join(' ')}`]
+      }
+      if (field === 'email') {
+        const prefix = items.some((msg) => /already exists/i.test(msg)) ? 'Email already registered' : 'Invalid email'
+        return [`${prefix}: ${items.join(' ')}`]
+      }
+      if (field === 'password') {
+        return [`Invalid password: ${items.join(' ')}`]
+      }
+      if (field === 'non_field_errors') {
+        return items
+      }
+      const label = labelMap[field] || field.replace(/_/g, ' ')
+      return [`${label}: ${items.join(' ')}`]
+    })
   return messages.join(' ')
+}
+
+const extractRetryAfterSeconds = (response) => {
+  if (!response) return 0
+  const headers = response.headers
+  const rawHeader = typeof headers?.get === 'function'
+    ? headers.get('retry-after')
+    : (headers?.['retry-after'] ?? headers?.['Retry-After'])
+  if (rawHeader !== undefined && rawHeader !== null && String(rawHeader).trim() !== '') {
+    const trimmed = String(rawHeader).trim()
+    if (/^\d+(\.\d+)?$/.test(trimmed)) {
+      const parsedNum = Math.ceil(Number(trimmed))
+      if (parsedNum > 0) return parsedNum
+    } else {
+      const parsedDate = Date.parse(trimmed)
+      if (!Number.isNaN(parsedDate)) {
+        const diffSeconds = Math.ceil((parsedDate - Date.now()) / 1000)
+        if (diffSeconds > 0) return diffSeconds
+      }
+    }
+  }
+  const data = response.data
+  const bodySeconds = Number(data?.retry_after ?? data?.remaining_seconds)
+  if (Number.isFinite(bodySeconds) && bodySeconds > 0) {
+    return Math.ceil(bodySeconds)
+  }
+  return 0
+}
+
+const formatRegistrationCooldown = (seconds) => {
+  const safeSeconds = Math.max(1, Math.ceil(Number(seconds) || 0))
+  return `Too many registration attempts. Please try again in ${safeSeconds} ${safeSeconds === 1 ? 'second' : 'seconds'}.`
 }
 
 const apiErrorMessage = (error, fallback) => {
@@ -178,13 +224,18 @@ const registrationErrorMessage = (error) => {
     return detail || "Public registration is disabled. Contact your institution's administrator."
   }
   if (status === 429) {
-    return 'Too many registration attempts. Please wait before trying again.'
+    const wait = extractRetryAfterSeconds(response)
+    if (wait > 0) return formatRegistrationCooldown(wait)
+    return detail || 'Too many registration attempts. Please wait before trying again.'
   }
   if (status === 400) {
-    if (detail) return detail
     const formatted = formatValidationEntries(data, registrationFieldLabels)
-    if (formatted) return formatted
-    return 'Invalid registration details. Check all required fields and try again.'
+    const remainingText = typeof data?.remaining_attempts === 'number' && data.remaining_attempts > 0
+      ? ` (${data.remaining_attempts} ${data.remaining_attempts === 1 ? 'attempt' : 'attempts'} remaining.)`
+      : ''
+    if (formatted) return `${formatted}${remainingText}`
+    if (detail) return `${detail}${remainingText}`
+    return `Invalid registration details. Check all required fields and try again.${remainingText}`
   }
   if (status >= 500) {
     return detail || 'A server error occurred while creating your account. Please try again later or contact your administrator.'
@@ -333,10 +384,61 @@ function GoogleSSOCallback({onLogin}) {
 }
 
 function Register(){
- const [form,setForm]=useState({username:'',email:'',first_name:'',last_name:'',employee_code:'',department:'',designation:'',password:''});const [msg,setMsg]=useState('');const [err,setErr]=useState('');const [busy,setBusy]=useState(false)
+ const [form,setForm]=useState({username:'',email:'',first_name:'',last_name:'',employee_code:'',department:'',designation:'',password:''});const [msg,setMsg]=useState('');const [err,setErr]=useState('');const [busy,setBusy]=useState(false);const [cooldownSeconds,setCooldownSeconds]=useState(0);const submittingRef=useRef(false)
  const change=e=>setForm({...form,[e.target.name]:e.target.value})
- const submit=async e=>{e.preventDefault();if(busy)return;setMsg('');setErr('');setBusy(true);try{const {data}=await api.post('auth/register/',form);setMsg(data.detail||'Account created. Check your email to verify the address before signing in.')}catch(error){setErr(registrationErrorMessage(error))}finally{setBusy(false)}}
- return <div className="auth-layout"><div className="auth-showcase"><div className="brand light"><div className="brand-mark"><GraduationCap size={22}/></div><b>FacultyAdvance</b></div><div className="showcase-copy"><span className="eyebrow light-text">JOIN YOUR UNIVERSITY WORKSPACE</span><h1>Your academic journey,<br/>beautifully organized.</h1><p>Create your faculty account to maintain your academic contributions and appraisal history.</p></div><div className="showcase-footer">Faculty appraisal · Research discovery · Digital reporting</div></div><div className="auth-form-wrap"><form className="auth-card" onSubmit={submit}><span className="eyebrow">FACULTY REGISTRATION</span><h2>Create your account</h2><p className="muted">New registrations are assigned the Faculty role and must verify email before signing in.</p>{msg&&<div className="alert success" role="status">{msg}</div>}{err&&<div className="alert error" role="alert">{err}</div>}<div className="form-grid"><label>First name<input name="first_name" value={form.first_name} onChange={change} required/></label><label>Last name<input name="last_name" value={form.last_name} onChange={change} required/></label></div><label>Username<input name="username" value={form.username} onChange={change} required/></label><label>Official email<input name="email" type="email" value={form.email} onChange={change} required/></label><div className="form-grid"><label>Employee code<input name="employee_code" value={form.employee_code} onChange={change} required/></label><label>Department<input name="department" value={form.department} onChange={change} required/></label></div><label>Designation<input name="designation" value={form.designation} onChange={change}/></label><label>Password (12+ characters, three character types)<input name="password" type="password" value={form.password} onChange={change} minLength="12" autoComplete="new-password" required/></label><button className="primary-btn full" disabled={busy}>{busy?'Creating account…':'Create account'} <ChevronRight size={17}/></button><p className="auth-switch">Already registered? <Link to="/login">Sign in</Link></p></form></div></div>
+ useEffect(()=>{
+  let active=true
+  Promise.resolve(api.get('auth/register/')).then((res)=>{
+   if(!active||!res)return
+   const data=res.data
+   if(data?.cooldown_active){
+    const wait=extractRetryAfterSeconds(res)
+    if(wait>0){
+     setCooldownSeconds(wait)
+     setErr('')
+    }
+   }
+  }).catch(()=>{})
+  return ()=>{active=false}
+ },[])
+ useEffect(()=>{
+  if(cooldownSeconds<=0)return undefined
+  const timer=setInterval(()=>{
+   setCooldownSeconds((prev)=>Math.max(0,prev-1))
+  },1000)
+  return ()=>clearInterval(timer)
+ },[cooldownSeconds>0])
+ const submit=async e=>{
+  e.preventDefault()
+  if(busy||submittingRef.current||cooldownSeconds>0)return
+  submittingRef.current=true
+  setMsg('')
+  setErr('')
+  setBusy(true)
+  try{
+   const {data}=await api.post('auth/register/',form)
+   setCooldownSeconds(0)
+   setMsg(data.detail||'Account created. Check your email to verify the address before signing in.')
+  }catch(error){
+   const response=error?.response
+   const status=response?.status
+   const data=response?.data
+   const wait=extractRetryAfterSeconds(response)
+   if(wait>0&&(status===429||data?.cooldown_active)){
+    setCooldownSeconds(wait)
+    setErr(status===400?formatValidationEntries(data,registrationFieldLabels):'')
+   }else{
+    setErr(registrationErrorMessage(error))
+   }
+  }finally{
+   submittingRef.current=false
+   setBusy(false)
+  }
+ }
+ const alertText=cooldownSeconds>0
+  ?(err?`${formatRegistrationCooldown(cooldownSeconds)} ${err}`:formatRegistrationCooldown(cooldownSeconds))
+  :err
+ return <div className="auth-layout"><div className="auth-showcase"><div className="brand light"><div className="brand-mark"><GraduationCap size={22}/></div><b>FacultyAdvance</b></div><div className="showcase-copy"><span className="eyebrow light-text">JOIN YOUR UNIVERSITY WORKSPACE</span><h1>Your academic journey,<br/>beautifully organized.</h1><p>Create your faculty account to maintain your academic contributions and appraisal history.</p></div><div className="showcase-footer">Faculty appraisal · Research discovery · Digital reporting</div></div><div className="auth-form-wrap"><form className="auth-card" onSubmit={submit}><span className="eyebrow">FACULTY REGISTRATION</span><h2>Create your account</h2><p className="muted">New registrations are assigned the Faculty role and must verify email before signing in.</p>{msg&&<div className="alert success" role="status">{msg}</div>}{alertText&&<div className="alert error" role="alert">{alertText}</div>}<div className="form-grid"><label>First name<input name="first_name" value={form.first_name} onChange={change} required/></label><label>Last name<input name="last_name" value={form.last_name} onChange={change} required/></label></div><label>Username<input name="username" value={form.username} onChange={change} required/></label><label>Official email<input name="email" type="email" value={form.email} onChange={change} required/></label><div className="form-grid"><label>Employee code<input name="employee_code" value={form.employee_code} onChange={change} required/></label><label>Department<input name="department" value={form.department} onChange={change} required/></label></div><label>Designation<input name="designation" value={form.designation} onChange={change}/></label><label>Password (12+ characters, three character types)<input name="password" type="password" value={form.password} onChange={change} minLength="12" autoComplete="new-password" required/></label><button className="primary-btn full" disabled={busy||cooldownSeconds>0}>{busy?'Creating account…':cooldownSeconds>0?`Try again in ${cooldownSeconds}s`:'Create account'} <ChevronRight size={17}/></button><p className="auth-switch">Already registered? <Link to="/login">Sign in</Link></p></form></div></div>
 }
 
 function PasswordRecovery(){
@@ -759,11 +861,75 @@ function Profile({user,onUpdated}){
   </>
 }
 
+const categoryCodePattern = /^[A-Z][A-Z0-9_]{1,29}$/
+const predefinedCategoryLabels = Object.fromEntries(categories)
+
+const parseAndValidatePolicyRules = (rawText) => {
+  let rules
+  try {
+    rules = JSON.parse(rawText)
+  } catch {
+    return { error: 'Policy rules must be valid JSON.' }
+  }
+  if (!rules || typeof rules !== 'object' || Array.isArray(rules)) {
+    return { error: 'Policy rules must be a JSON object keyed by activity category.' }
+  }
+  const seen = {}
+  const supported = new Set(['points_per_item', 'max_points', 'is_enabled', 'label'])
+  for (const [cat, rule] of Object.entries(rules)) {
+    const ci = cat.trim().toUpperCase()
+    if (seen[ci]) {
+      return { error: `Duplicate category identifier "${cat}" conflicts with "${seen[ci]}".` }
+    }
+    seen[ci] = cat
+    if (!categoryCodePattern.test(cat)) {
+      return { error: `${cat || '(empty)'}: Category identifier must be 2–30 uppercase letters, digits, or underscores starting with a letter.` }
+    }
+    if (!rule || typeof rule !== 'object' || Array.isArray(rule)) {
+      return { error: `${cat}: Rule definition must be a JSON object.` }
+    }
+    for (const key of Object.keys(rule)) {
+      if (!supported.has(key)) {
+        return { error: `${cat}: Unsupported rule field "${key}".` }
+      }
+    }
+    if (rule.label !== undefined && rule.label !== null && (typeof rule.label !== 'string' || rule.label.trim().length > 120)) {
+      return { error: `${cat}: Category label must be text up to 120 characters.` }
+    }
+    if (rule.is_enabled !== undefined && typeof rule.is_enabled !== 'boolean') {
+      return { error: `${cat}: is_enabled must be true or false.` }
+    }
+    const pts = rule.points_per_item
+    if (typeof pts !== 'number' || !Number.isFinite(pts) || pts < 0) {
+      return { error: `${cat}: Points per item must be zero or greater.` }
+    }
+    const cap = rule.max_points
+    if (cap !== null && cap !== undefined && (typeof cap !== 'number' || !Number.isFinite(cap) || cap < 0)) {
+      return { error: `${cat}: Maximum category score must be zero or greater, or blank for no limit.` }
+    }
+    if (rule.is_enabled !== false && cap !== null && cap !== undefined && pts > 0 && cap < pts) {
+      return { error: `${cat}: Maximum category score cannot be less than points per item.` }
+    }
+  }
+  return { rules }
+}
+
 function CriteriaManagement(){
-  const [policies,setPolicies]=useState([]);const [periods,setPeriods]=useState([]);const [selected,setSelected]=useState(null);const [rulesText,setRulesText]=useState('{}');const [busy,setBusy]=useState(false);const [message,setMessage]=useState('');const [error,setError]=useState('')
+  const [policies,setPolicies]=useState([]);const [periods,setPeriods]=useState([]);const [selected,setSelected]=useState(null);const [rulesText,setRulesText]=useState('{}');const [busy,setBusy]=useState(false);const [message,setMessage]=useState('');const [error,setError]=useState('');const [customCode,setCustomCode]=useState('');const [customLabel,setCustomLabel]=useState('')
   const load=async()=>{setError('');try{const [policyResponse,periodResponse]=await Promise.all([api.get('policies/'),api.get('periods/')]);const policyItems=policyResponse.data.results||policyResponse.data||[];setPolicies(policyItems);setPeriods(periodResponse.data.results||periodResponse.data||[])}catch{setError('Unable to load appraisal policies.')}}
   useEffect(()=>{load()},[])
   const parsedRules=(()=>{try{const obj=JSON.parse(rulesText);return obj&&typeof obj==='object'&&!Array.isArray(obj)?obj:null}catch{return null}})()
+  const displayedCategories=(()=>{
+    const list=categories.map(([cat,label])=>[cat,parsedRules?.[cat]?.label||label,false])
+    if(parsedRules){
+      Object.entries(parsedRules).forEach(([cat,rule])=>{
+        if(!predefinedCategoryLabels[cat]){
+          list.push([cat,(rule&&typeof rule==='object'&&rule.label)||cat.replace(/_/g,' '),true])
+        }
+      })
+    }
+    return list
+  })()
   const updateCategoryRule=(cat,field,rawVal)=>{
     const base=parsedRules?{...parsedRules}:{}
     const existing=base[cat]&&typeof base[cat]==='object'?{...base[cat]}:{points_per_item:0,max_points:null}
@@ -773,9 +939,38 @@ function CriteriaManagement(){
       existing.max_points=rawVal===''?null:Number(rawVal)
     }else if(field==='is_enabled'){
       existing.is_enabled=Boolean(rawVal)
+    }else if(field==='label'){
+      const cleaned=String(rawVal||'')
+      if(cleaned.trim())existing.label=cleaned
+      else delete existing.label
     }
     base[cat]=existing
     setRulesText(JSON.stringify(base,null,2))
+  }
+  const addCustomCategory=()=>{
+    if(!isDraft)return
+    setError('');setMessage('')
+    const code=customCode.trim().toUpperCase()
+    const label=customLabel.trim()
+    if(!categoryCodePattern.test(code)){
+      setError('Custom category identifier must be 2–30 uppercase letters, digits, or underscores starting with a letter (e.g. EXTRA).')
+      return
+    }
+    const base=parsedRules?{...parsedRules}:{}
+    if(Object.keys(base).some(k=>k.toUpperCase()===code)){
+      setError(`Category "${code}" is already defined in this policy draft.`)
+      return
+    }
+    base[code]={points_per_item:0,max_points:null,is_enabled:true,...(label?{label}:{})}
+    setRulesText(JSON.stringify(base,null,2))
+    setCustomCode('');setCustomLabel('')
+    setMessage(`Added custom category "${code}". Set its points and click Save draft or Approve & lock.`)
+  }
+  const removeCustomCategory=(cat)=>{
+    if(!isDraft||predefinedCategoryLabels[cat]||!parsedRules)return
+    const next={...parsedRules}
+    delete next[cat]
+    setRulesText(JSON.stringify(next,null,2))
   }
   const loadFromCriteria=async()=>{
     setError('');setMessage('')
@@ -790,6 +985,11 @@ function CriteriaManagement(){
           ?{points_per_item:Number(c.points_per_item||0),max_points:c.max_points!=null&&c.max_points!==''?Number(c.max_points):null,is_enabled:true}
           :{points_per_item:0,max_points:null,is_enabled:c?false:true}
       })
+      list.filter(c=>!predefinedCategoryLabels[c.category]).forEach(c=>{
+        next[c.category]=c.is_enabled!==false
+          ?{points_per_item:Number(c.points_per_item||0),max_points:c.max_points!=null&&c.max_points!==''?Number(c.max_points):null,is_enabled:true,...(c.label?{label:c.label}:{})}
+          :{points_per_item:0,max_points:null,is_enabled:false,...(c.label?{label:c.label}:{})}
+      })
       setRulesText(JSON.stringify(next,null,2))
       setMessage('Loaded university criteria into draft. Review and click Save draft.')
     }catch(e){
@@ -799,38 +999,33 @@ function CriteriaManagement(){
   const createDraft=async()=>{const period=periods.find(item=>item.is_active);if(!period){setError('Create or activate an appraisal period before drafting its policy.');return}const version=Math.max(0,...policies.filter(item=>item.period===period.id).map(item=>item.version))+1;setBusy(true);setError('');try{const {data}=await api.post('policies/',{period:period.id,version,rules:{}});setSelected(data);setRulesText(JSON.stringify(data.rules,null,2));setMessage('Draft created. Add policy rules and save before approval.');await load()}catch(e){setError(apiErrorMessage(e,'Unable to create policy draft.'))}finally{setBusy(false)}}
   const saveDraft=async()=>{
     if(!selected||selected.status!=='DRAFT')return
-    setBusy(true);setError('');setMessage('')
+    setError('');setMessage('')
+    const validated=parseAndValidatePolicyRules(rulesText)
+    if(validated.error){setError(validated.error);return}
+    setBusy(true)
     try{
-      const rules=JSON.parse(rulesText)
-      for(const [cat,rule] of Object.entries(rules||{})){
-        const pts=Number(rule?.points_per_item)
-        const cap=rule?.max_points
-        if(Number.isNaN(pts)||pts<0){
-          setError(`${cat}: Points per item must be zero or greater.`)
-          setBusy(false)
-          return
-        }
-        if(cap!==null&&cap!==undefined&&(Number.isNaN(Number(cap))||Number(cap)<0)){
-          setError(`${cat}: Maximum category score must be zero or greater, or blank for no limit.`)
-          setBusy(false)
-          return
-        }
-        if(rule?.is_enabled!==false&&cap!==null&&cap!==undefined&&pts>0&&Number(cap)<pts){
-          setError(`${cat}: Maximum category score cannot be less than points per item.`)
-          setBusy(false)
-          return
-        }
-      }
-      const {data}=await api.patch(`policies/${selected.id}/`,{rules})
+      const {data}=await api.patch(`policies/${selected.id}/`,{rules:validated.rules})
       setSelected(data);setRulesText(JSON.stringify(data.rules,null,2));setMessage('Draft saved. Approval makes this policy immutable.');await load()
     }catch(e){
       setError(apiErrorMessage(e,'Rules must be valid JSON with non-negative points_per_item and optional max_points.'))
     }finally{setBusy(false)}
   }
-  const approve=async()=>{if(!selected)return;setBusy(true);setError('');try{const {data}=await api.post(`policies/${selected.id}/approve/`);setSelected(data);setMessage('Policy approved and locked for this appraisal version.');await load()}catch(e){setError(apiErrorMessage(e,'Unable to approve policy.'))}finally{setBusy(false)}}
-  const openPolicy=policy=>{setSelected(policy);setRulesText(JSON.stringify(policy.rules,null,2));setMessage('');setError('')}
+  const approve=async()=>{
+    if(!selected)return
+    setError('');setMessage('')
+    const validated=parseAndValidatePolicyRules(rulesText)
+    if(validated.error){setError(validated.error);return}
+    setBusy(true)
+    try{
+      const {data}=await api.post(`policies/${selected.id}/approve/`,{rules:validated.rules})
+      setSelected(data);setRulesText(JSON.stringify(data.rules,null,2));setMessage('Policy approved and locked for this appraisal version.');await load()
+    }catch(e){
+      setError(apiErrorMessage(e,'Unable to approve policy.'))
+    }finally{setBusy(false)}
+  }
+  const openPolicy=policy=>{setSelected(policy);setRulesText(JSON.stringify(policy.rules,null,2));setCustomCode('');setCustomLabel('');setMessage('');setError('')}
   const isDraft=selected?.status==='DRAFT'
-  return <><PageIntro title="Appraisal policies" description="Create period-specific scoring drafts according to university-approved rules. Approved versions are immutable and recorded with each submission." action={<div className="inline-actions"><Link to="/administration" className="secondary-btn">Configure default criteria</Link><button className="primary-btn" onClick={createDraft} disabled={busy}><Plus size={16}/> New policy draft</button></div>} />{message&&<div className="alert success">{message}</div>}{error&&<div className="alert error" role="alert">{error}</div>}<div className="panel table-panel"><div className="table-toolbar"><div><h3>Policy versions</h3><p>Only approved policies contribute to appraisal scores.</p></div></div>{policies.length===0?<EmptyState title="No policies configured" description="Create and approve a scoring policy before faculty submit an appraisal."/>:<div className="table-wrap"><table><thead><tr><th>Period</th><th>Version</th><th>Status</th><th>Approved by</th><th>Action</th></tr></thead><tbody>{policies.map(policy=><tr key={policy.id}><td>{periods.find(item=>item.id===policy.period)?.name||`Period ${policy.period}`}</td><td>{policy.version}</td><td><StatusBadge status={policy.status}/></td><td>{policy.approved_by||'—'}</td><td><button className="secondary-btn" onClick={()=>openPolicy(policy)}>View / edit</button></td></tr>)}</tbody></table></div>}</div>{selected&&<div className="panel activity-form policy-editor"><div className="panel-heading"><div><h3>{periods.find(p=>p.id===selected.period)?.name||`Period ${selected.period}`} · Version {selected.version} · {selected.status}</h3><p>Configure points per verified activity and optional category maximum caps according to university-approved rules.</p></div>{isDraft&&<button type="button" className="secondary-btn" onClick={loadFromCriteria} disabled={busy}>Load university criteria</button>}</div>{parsedRules&&<div className="table-wrap" style={{marginBottom:'14px'}}><table><thead><tr><th>Activity category</th><th>Enabled</th><th>Points per verified item</th><th>Max category score (optional)</th></tr></thead><tbody>{categories.map(([cat,label])=>{const r=parsedRules[cat]||{};const enabled=r.is_enabled!==false;return <tr key={cat}><td><b>{label}</b><small>{cat}</small></td><td><input type="checkbox" style={{width:'auto'}} aria-label={`Enable ${label}`} checked={enabled} disabled={!isDraft} onChange={e=>updateCategoryRule(cat,'is_enabled',e.target.checked)}/></td><td><input type="number" min="0" step="0.01" aria-label={`Points for ${label}`} value={r.points_per_item??''} placeholder="0" readOnly={!isDraft} onChange={e=>updateCategoryRule(cat,'points_per_item',e.target.value)}/></td><td><input type="number" min="0" step="0.01" aria-label={`Max score for ${label}`} value={r.max_points??''} placeholder="No cap" readOnly={!isDraft} onChange={e=>updateCategoryRule(cat,'max_points',e.target.value)}/></td></tr>})}</tbody></table></div>}<label>Policy rules (JSON)<textarea value={rulesText} onChange={e=>setRulesText(e.target.value)} rows="10" readOnly={!isDraft} spellCheck="false"/></label><div className="form-actions"><button className="secondary-btn" type="button" onClick={()=>setSelected(null)}>Close</button>{isDraft&&<><button className="secondary-btn" type="button" onClick={saveDraft} disabled={busy}>{busy?'Saving…':'Save draft'}</button><button className="primary-btn" type="button" onClick={approve} disabled={busy}>{busy?'Approving…':'Approve & lock'}</button></>}</div></div>}</>
+  return <><PageIntro title="Appraisal policies" description="Create period-specific scoring drafts according to university-approved rules. Approved versions are immutable and recorded with each submission." action={<div className="inline-actions"><Link to="/administration" className="secondary-btn">Configure default criteria</Link><button className="primary-btn" onClick={createDraft} disabled={busy}><Plus size={16}/> New policy draft</button></div>} />{message&&<div className="alert success">{message}</div>}{error&&<div className="alert error" role="alert">{error}</div>}<div className="panel table-panel"><div className="table-toolbar"><div><h3>Policy versions</h3><p>Only approved policies contribute to appraisal scores.</p></div></div>{policies.length===0?<EmptyState title="No policies configured" description="Create and approve a scoring policy before faculty submit an appraisal."/>:<div className="table-wrap"><table><thead><tr><th>Period</th><th>Version</th><th>Status</th><th>Approved by</th><th>Action</th></tr></thead><tbody>{policies.map(policy=><tr key={policy.id}><td>{periods.find(item=>item.id===policy.period)?.name||`Period ${policy.period}`}</td><td>{policy.version}</td><td><StatusBadge status={policy.status}/></td><td>{policy.approved_by||'—'}</td><td><button className="secondary-btn" onClick={()=>openPolicy(policy)}>View / edit</button></td></tr>)}</tbody></table></div>}</div>{selected&&<div className="panel activity-form policy-editor"><div className="panel-heading"><div><h3>{periods.find(p=>p.id===selected.period)?.name||`Period ${selected.period}`} · Version {selected.version} · {selected.status}</h3><p>Configure points per verified activity and optional category maximum caps according to university-approved rules.</p></div>{isDraft&&<button type="button" className="secondary-btn" onClick={loadFromCriteria} disabled={busy}>Load university criteria</button>}</div>{parsedRules&&<div className="table-wrap" style={{marginBottom:'14px'}}><table><thead><tr><th>Activity category</th><th>Enabled</th><th>Points per verified item</th><th>Max category score (optional)</th></tr></thead><tbody>{displayedCategories.map(([cat,label,isCustom])=>{const r=parsedRules[cat]||{};const enabled=r.is_enabled!==false;return <tr key={cat}><td><b>{label}</b><small>{cat}{isCustom?' · Custom':''}</small>{isCustom&&isDraft&&<div className="inline-actions" style={{marginTop:'4px'}}><input aria-label={`Display label for ${cat}`} value={r.label??''} placeholder="Display name" onChange={e=>updateCategoryRule(cat,'label',e.target.value)} style={{maxWidth:'180px'}}/><button type="button" className="tiny-btn" onClick={()=>removeCustomCategory(cat)}>Remove</button></div>}</td><td><input type="checkbox" style={{width:'auto'}} aria-label={`Enable ${label}`} checked={enabled} disabled={!isDraft} onChange={e=>updateCategoryRule(cat,'is_enabled',e.target.checked)}/></td><td><input type="number" min="0" step="0.01" aria-label={`Points for ${label}`} value={r.points_per_item??''} placeholder="0" readOnly={!isDraft} onChange={e=>updateCategoryRule(cat,'points_per_item',e.target.value)}/></td><td><input type="number" min="0" step="0.01" aria-label={`Max score for ${label}`} value={r.max_points??''} placeholder="No cap" readOnly={!isDraft} onChange={e=>updateCategoryRule(cat,'max_points',e.target.value)}/></td></tr>})}</tbody></table></div>}{isDraft&&<div className="form-grid" style={{marginBottom:'14px',alignItems:'end'}}><label>Custom category code<input aria-label="Custom category code" value={customCode} onChange={e=>setCustomCode(e.target.value)} placeholder="e.g. EXTRA" maxLength={30}/></label><label>Display name (optional)<input aria-label="Custom category label" value={customLabel} onChange={e=>setCustomLabel(e.target.value)} placeholder="e.g. Extra academic contribution" maxLength={120}/></label><div><button type="button" className="secondary-btn" onClick={addCustomCategory} disabled={busy}>Add custom category</button></div></div>}<label>Policy rules (JSON)<textarea value={rulesText} onChange={e=>setRulesText(e.target.value)} rows="10" readOnly={!isDraft} spellCheck="false"/></label><div className="form-actions"><button className="secondary-btn" type="button" onClick={()=>setSelected(null)}>Close</button>{isDraft&&<><button className="secondary-btn" type="button" onClick={saveDraft} disabled={busy}>{busy?'Saving…':'Save draft'}</button><button className="primary-btn" type="button" onClick={approve} disabled={busy}>{busy?'Approving…':'Approve & lock'}</button></>}</div></div>}</>
 }
 
 function Activities({user,onNotificationsChanged}){
@@ -853,14 +1048,19 @@ function Activities({user,onNotificationsChanged}){
  const [isLocked,setIsLocked]=useState(false)
  const [isRevision,setIsRevision]=useState(false)
  const [activePeriod,setActivePeriod]=useState(null)
+ const [categoryOptions,setCategoryOptions]=useState(categories)
 
  const load=async()=>{
   try{
-   const [actRes,subRes,perRes]=await Promise.all([
+   const [actRes,subRes,perRes,catRes]=await Promise.all([
     api.get('activities/'),
     user.role==='FACULTY'?api.get('submissions/'):Promise.resolve({data:[]}),
-    user.role==='FACULTY'?api.get('periods/'):Promise.resolve({data:[]})
+    user.role==='FACULTY'?api.get('periods/'):Promise.resolve({data:[]}),
+    Promise.resolve(api.get('criteria/categories/')).catch(()=>null)
    ])
+   if(catRes&&Array.isArray(catRes.data)&&catRes.data.length){
+    setCategoryOptions(catRes.data.map(item=>[item.category,item.label||item.category]))
+   }
    const activities=actRes.data.results||actRes.data||[]
    setItems(activities)
    if(user.role==='FACULTY'){
@@ -1093,7 +1293,7 @@ function Activities({user,onNotificationsChanged}){
    </div>
    <div className="form-grid">
     <label>Activity category
-     <select name="category" value={form.category} onChange={change}>{categories.map(x=><option value={x[0]} key={x[0]}>{x[1]}</option>)}</select>
+     <select name="category" value={form.category} onChange={change}>{categoryOptions.map(x=><option value={x[0]} key={x[0]}>{x[1]}</option>)}</select>
      {fieldErrors.category&&<small className="field-error">{fieldErrors.category}</small>}
     </label>
     <label>Activity date

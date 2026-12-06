@@ -1,9 +1,10 @@
-import csv
-import os
-import uuid
-import logging
 import hashlib
+import logging
+import math
+import os
 import secrets
+import time
+import uuid
 from datetime import date, timedelta
 from io import BytesIO, StringIO
 from xml.sax.saxutils import escape
@@ -11,6 +12,8 @@ from PIL import Image, UnidentifiedImageError
 import requests
 from django.contrib.auth import get_user_model
 from django.contrib.auth import password_validation
+import csv
+from django.core.cache import cache
 from django.core import signing
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db.models import Q
@@ -26,7 +29,8 @@ from rest_framework.decorators import action
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
-from rest_framework.throttling import ScopedRateThrottle
+from rest_framework.exceptions import Throttled
+from rest_framework.throttling import AnonRateThrottle, ScopedRateThrottle
 from rest_framework_simplejwt.views import TokenObtainPairView
 from rest_framework.parsers import MultiPartParser, FormParser
 from rest_framework.viewsets import ModelViewSet
@@ -34,7 +38,7 @@ from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import getSampleStyleSheet
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, LongTable, TableStyle
-from .models import Activity, EvidenceDocument, AppraisalPeriod, AppraisalSubmission, Review, Notification, AppraisalCriterion, AppraisalPolicy, GoogleSSOLoginTicket, is_activity_locked_for_faculty
+from .models import Activity, EvidenceDocument, AppraisalPeriod, AppraisalSubmission, Review, Notification, AppraisalCriterion, AppraisalPolicy, GoogleSSOLoginTicket, is_activity_locked_for_faculty, validate_policy_rules
 from .serializers import RegisterSerializer, UserSerializer, ActivitySerializer, EvidenceSerializer, PeriodSerializer, SubmissionSerializer, ReviewSerializer, NotificationSerializer, CriterionSerializer, AppraisalPolicySerializer, StrongTokenObtainPairSerializer
 from .permissions import IsReviewerOrAdmin, IsAdminRole, IsActivityOwnerOrAdmin
 from .services import (
@@ -43,6 +47,7 @@ from .services import (
     calculate_appraisal,
     get_active_appraisal_period,
     get_approved_policy,
+    get_available_categories,
     recalculate_editable_submissions_for_period,
     recalculate_submission_score,
     record_audit_event,
@@ -234,22 +239,235 @@ class GoogleSSOCompleteView(APIView):
             })
 
 
+class RegistrationAttemptLimiter:
+    """Cache-backed failed registration attempt counter and cooldown enforcer per client."""
+
+    cache_prefix = "registration_failed_attempts"
+
+    @staticmethod
+    def _limits():
+        max_attempts = max(1, int(getattr(settings, "REGISTRATION_MAX_FAILED_ATTEMPTS", 3)))
+        cooldown_seconds = max(1, int(getattr(settings, "REGISTRATION_COOLDOWN_SECONDS", 30)))
+        window_seconds = max(
+            cooldown_seconds,
+            int(getattr(settings, "REGISTRATION_ATTEMPT_WINDOW_SECONDS", 300)),
+        )
+        return max_attempts, cooldown_seconds, window_seconds
+
+    def _cache_key(self, request):
+        ident = AnonRateThrottle().get_ident(request) or "unknown"
+        return f"{self.cache_prefix}:{ident}"
+
+    @staticmethod
+    def _build_status(*, failed_attempts, max_attempts, cooldown_seconds, cooldown_until, now):
+        remaining_seconds = max(0, int(math.ceil(cooldown_until - now))) if cooldown_until > now else 0
+        cooldown_active = remaining_seconds > 0
+        remaining_attempts = 0 if cooldown_active else max(0, max_attempts - failed_attempts)
+        return {
+            "failed_attempts": failed_attempts,
+            "max_attempts": max_attempts,
+            "remaining_attempts": remaining_attempts,
+            "cooldown_active": cooldown_active,
+            "cooldown_seconds": cooldown_seconds,
+            "remaining_seconds": remaining_seconds,
+            "retry_after": remaining_seconds if cooldown_active else 0,
+        }
+
+    def get_status(self, request):
+        max_attempts, cooldown_seconds, window_seconds = self._limits()
+        now = time.time()
+        key = self._cache_key(request)
+        state = cache.get(key)
+        if not isinstance(state, dict):
+            return self._build_status(
+                failed_attempts=0,
+                max_attempts=max_attempts,
+                cooldown_seconds=cooldown_seconds,
+                cooldown_until=0.0,
+                now=now,
+            )
+        window_started_at = float(state.get("window_started_at", now))
+        cooldown_until = float(state.get("cooldown_until", 0.0))
+        failed_attempts = int(state.get("failed_attempts", 0))
+        if (cooldown_until and now >= cooldown_until) or (now - window_started_at >= window_seconds):
+            cache.delete(key)
+            return self._build_status(
+                failed_attempts=0,
+                max_attempts=max_attempts,
+                cooldown_seconds=cooldown_seconds,
+                cooldown_until=0.0,
+                now=now,
+            )
+        return self._build_status(
+            failed_attempts=failed_attempts,
+            max_attempts=max_attempts,
+            cooldown_seconds=cooldown_seconds,
+            cooldown_until=cooldown_until,
+            now=now,
+        )
+
+    def record_failure(self, request):
+        max_attempts, cooldown_seconds, window_seconds = self._limits()
+        now = time.time()
+        key = self._cache_key(request)
+        state = cache.get(key)
+        if not isinstance(state, dict):
+            state = None
+        else:
+            window_started_at = float(state.get("window_started_at", now))
+            cooldown_until = float(state.get("cooldown_until", 0.0))
+            if (cooldown_until and now >= cooldown_until) or (now - window_started_at >= window_seconds):
+                state = None
+
+        if state is None:
+            failed_attempts = 1
+            window_started_at = now
+            cooldown_until = 0.0
+        else:
+            failed_attempts = int(state.get("failed_attempts", 0)) + 1
+            window_started_at = float(state.get("window_started_at", now))
+            cooldown_until = float(state.get("cooldown_until", 0.0))
+
+        if failed_attempts >= max_attempts:
+            cooldown_until = now + cooldown_seconds
+            ttl = cooldown_seconds + 1
+        else:
+            elapsed = max(0, int(now - window_started_at))
+            ttl = max(1, window_seconds - elapsed)
+
+        cache.set(
+            key,
+            {
+                "failed_attempts": failed_attempts,
+                "window_started_at": window_started_at,
+                "cooldown_until": cooldown_until,
+            },
+            timeout=ttl,
+        )
+        return self._build_status(
+            failed_attempts=failed_attempts,
+            max_attempts=max_attempts,
+            cooldown_seconds=cooldown_seconds,
+            cooldown_until=cooldown_until,
+            now=now,
+        )
+
+    def reset(self, request):
+        cache.delete(self._cache_key(request))
+
+
+registration_limiter = RegistrationAttemptLimiter()
+
+
+def _cooldown_message(seconds):
+    unit = "second" if seconds == 1 else "seconds"
+    return f"Too many registration attempts. Please try again in {seconds} {unit}."
+
+
 class RegisterView(generics.CreateAPIView):
     serializer_class = RegisterSerializer
     permission_classes = [AllowAny]
-    throttle_classes = [ScopedRateThrottle]
+    throttle_classes = [AnonRateThrottle, ScopedRateThrottle]
     throttle_scope = "registration"
 
+    def get_throttles(self):
+        if getattr(self.request, "method", "GET") == "GET":
+            return [AnonRateThrottle()]
+        return super().get_throttles()
+
+    def _scoped_throttle_wait(self, request):
+        throttle = ScopedRateThrottle()
+        throttle.scope = self.throttle_scope
+        rate = throttle.get_rate()
+        if not rate:
+            return 0
+        throttle.rate = rate
+        throttle.num_requests, throttle.duration = throttle.parse_rate(rate)
+        key = throttle.get_cache_key(request, self)
+        if key is None:
+            return 0
+        history = throttle.cache.get(key, [])
+        now = throttle.timer()
+        while history and history[-1] <= now - throttle.duration:
+            history.pop()
+        if len(history) >= throttle.num_requests:
+            remaining = throttle.duration - (now - history[-1])
+            return max(1, int(math.ceil(remaining)))
+        return 0
+
+    def handle_exception(self, exc):
+        if isinstance(exc, Throttled):
+            max_attempts = max(1, int(getattr(settings, "REGISTRATION_MAX_FAILED_ATTEMPTS", 3)))
+            cooldown_seconds = max(1, int(getattr(settings, "REGISTRATION_COOLDOWN_SECONDS", 30)))
+            wait = max(1, int(math.ceil(exc.wait or cooldown_seconds)))
+            response = Response(
+                {
+                    "detail": _cooldown_message(wait),
+                    "retry_after": wait,
+                    "remaining_seconds": wait,
+                    "remaining_attempts": 0,
+                    "max_attempts": max_attempts,
+                    "cooldown_seconds": cooldown_seconds,
+                    "cooldown_active": True,
+                },
+                status=status.HTTP_429_TOO_MANY_REQUESTS,
+            )
+            response["Retry-After"] = str(wait)
+            return response
+        return super().handle_exception(exc)
+
+    def get(self, request, *args, **kwargs):
+        status_payload = registration_limiter.get_status(request)
+        scoped_wait = self._scoped_throttle_wait(request)
+        if scoped_wait > status_payload["remaining_seconds"]:
+            status_payload = {
+                **status_payload,
+                "cooldown_active": True,
+                "remaining_attempts": 0,
+                "remaining_seconds": scoped_wait,
+                "retry_after": scoped_wait,
+                "detail": _cooldown_message(scoped_wait),
+            }
+        elif status_payload["cooldown_active"]:
+            status_payload["detail"] = _cooldown_message(status_payload["remaining_seconds"])
+        response = Response(status_payload, status=status.HTTP_200_OK)
+        if status_payload["cooldown_active"]:
+            response["Retry-After"] = str(status_payload["retry_after"])
+        return response
+
     def create(self, request, *args, **kwargs):
-        from django.conf import settings
         if not settings.PUBLIC_REGISTRATION_ENABLED:
             return Response(
                 {"detail": "Public registration is disabled. Contact your institution's administrator."},
                 status=status.HTTP_403_FORBIDDEN,
             )
+        current_status = registration_limiter.get_status(request)
+        if current_status["cooldown_active"]:
+            wait = current_status["retry_after"]
+            response = Response(
+                {
+                    "detail": _cooldown_message(wait),
+                    **current_status,
+                },
+                status=status.HTTP_429_TOO_MANY_REQUESTS,
+            )
+            response["Retry-After"] = str(wait)
+            return response
+
         serializer = self.get_serializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
+        if not serializer.is_valid():
+            failure_state = registration_limiter.record_failure(request)
+            payload = {**serializer.errors, **failure_state}
+            if failure_state["cooldown_active"]:
+                payload["detail"] = _cooldown_message(failure_state["retry_after"])
+            response = Response(payload, status=status.HTTP_400_BAD_REQUEST)
+            response["X-Registration-Remaining-Attempts"] = str(failure_state["remaining_attempts"])
+            if failure_state["cooldown_active"]:
+                response["Retry-After"] = str(failure_state["retry_after"])
+            return response
+
         user = serializer.save()
+        registration_limiter.reset(request)
         record_audit_event(
             actor=user,
             event_type="account_registered",
@@ -934,6 +1152,15 @@ class CriterionViewSet(ModelViewSet):
             },
         )
 
+    @action(detail=False, methods=["get"], url_path="categories", permission_classes=[IsAuthenticated])
+    def categories(self, request):
+        active_period = None
+        try:
+            active_period = get_active_appraisal_period()
+        except DjangoValidationError:
+            active_period = None
+        return Response(get_available_categories(period=active_period))
+
     @action(detail=False, methods=["post"], url_path="apply_to_period", permission_classes=[IsAdminRole])
     def apply_to_period(self, request):
         from django.db.models import Max
@@ -1013,20 +1240,30 @@ class AppraisalPolicyViewSet(ModelViewSet):
 
     @action(detail=True, methods=["post"])
     def approve(self, request, pk=None):
-        policy = self.get_object()
-        if policy.status != AppraisalPolicy.Status.DRAFT:
-            return Response({"detail": "Only draft policies can be approved."}, status=400)
-        policy.status = AppraisalPolicy.Status.APPROVED
-        policy.approved_by = request.user
-        policy.approved_at = timezone.now()
-        policy.save()
-        recalculate_editable_submissions_for_period(policy.period)
-        record_audit_event(
-            actor=request.user,
-            event_type="appraisal_policy_approved",
-            instance=policy,
-            details={"period_id": policy.period_id, "version": policy.version},
-        )
+        policy_obj = self.get_object()
+        try:
+            with transaction.atomic():
+                policy = AppraisalPolicy.objects.select_for_update().get(pk=policy_obj.pk)
+                if policy.status != AppraisalPolicy.Status.DRAFT:
+                    return Response({"detail": "Only draft policies can be approved."}, status=status.HTTP_400_BAD_REQUEST)
+                if "rules" in request.data:
+                    validate_policy_rules(request.data.get("rules"), require_all_predefined=False)
+                    policy.rules = request.data.get("rules")
+                policy.status = AppraisalPolicy.Status.APPROVED
+                policy.approved_by = request.user
+                policy.approved_at = timezone.now()
+                policy.save()
+                recalculate_editable_submissions_for_period(policy.period)
+                record_audit_event(
+                    actor=request.user,
+                    event_type="appraisal_policy_approved",
+                    instance=policy,
+                    details={"period_id": policy.period_id, "version": policy.version},
+                )
+        except DjangoValidationError as error:
+            if hasattr(error, "message_dict"):
+                return Response(error.message_dict, status=status.HTTP_400_BAD_REQUEST)
+            return Response({"detail": error.messages[0]}, status=status.HTTP_400_BAD_REQUEST)
         return Response(self.get_serializer(policy).data)
 
 def _sanitize_csv_cell(value):

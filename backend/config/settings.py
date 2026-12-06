@@ -298,10 +298,22 @@ REST_FRAMEWORK = {
         "anon": config("API_ANON_RATE", default="60/hour"),
         "user": config("API_USER_RATE", default="1000/hour"),
         "auth": config("AUTH_RATE", default="5/minute"),
-        "registration": config("REGISTRATION_RATE", default="3/hour"),
+        "registration": config("REGISTRATION_RATE", default="20/hour"),
         "email": config("EMAIL_ACTION_RATE", default="3/hour"),
     },
 }
+
+REGISTRATION_MAX_FAILED_ATTEMPTS = config("REGISTRATION_MAX_FAILED_ATTEMPTS", default=3, cast=int)
+REGISTRATION_COOLDOWN_SECONDS = config("REGISTRATION_COOLDOWN_SECONDS", default=30, cast=int)
+REGISTRATION_ATTEMPT_WINDOW_SECONDS = config("REGISTRATION_ATTEMPT_WINDOW_SECONDS", default=300, cast=int)
+if REGISTRATION_MAX_FAILED_ATTEMPTS < 1:
+    raise ImproperlyConfigured("REGISTRATION_MAX_FAILED_ATTEMPTS must be at least 1.")
+if REGISTRATION_COOLDOWN_SECONDS < 1:
+    raise ImproperlyConfigured("REGISTRATION_COOLDOWN_SECONDS must be at least 1.")
+if REGISTRATION_ATTEMPT_WINDOW_SECONDS < REGISTRATION_COOLDOWN_SECONDS:
+    raise ImproperlyConfigured(
+        "REGISTRATION_ATTEMPT_WINDOW_SECONDS must be greater than or equal to REGISTRATION_COOLDOWN_SECONDS."
+    )
 from datetime import timedelta
 SIMPLE_JWT = {"ACCESS_TOKEN_LIFETIME": timedelta(hours=8), "AUTH_HEADER_TYPES": ("Bearer",)}
 if not DEBUG:

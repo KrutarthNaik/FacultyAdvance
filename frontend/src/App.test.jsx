@@ -1,5 +1,5 @@
 // Runtime validation coverage for the sign-in experience.
-import { render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { BrowserRouter } from 'react-router-dom'
@@ -980,9 +980,12 @@ describe('sign-in experience', () => {
     const { resolveApiBaseUrl } = await vi.importActual('./api')
     expect(resolveApiBaseUrl('')).toBe('/api/')
     expect(resolveApiBaseUrl(undefined)).toBe('/api/')
-    expect(resolveApiBaseUrl('https://api.university.edu')).toBe('https://api.university.edu/api/')
-    expect(resolveApiBaseUrl('https://api.university.edu/api')).toBe('https://api.university.edu/api/')
-    expect(resolveApiBaseUrl('https://api.university.edu/api/')).toBe('https://api.university.edu/api/')
+    expect(resolveApiBaseUrl('http://127.0.0.1:8001/api/', true)).toBe('/api/')
+    expect(resolveApiBaseUrl('http://localhost:8001/api/', true)).toBe('/api/')
+    expect(resolveApiBaseUrl('http://127.0.0.1:8001/api/', false)).toBe('http://127.0.0.1:8001/api/')
+    expect(resolveApiBaseUrl('https://api.university.edu', false)).toBe('https://api.university.edu/api/')
+    expect(resolveApiBaseUrl('https://api.university.edu/api', false)).toBe('https://api.university.edu/api/')
+    expect(resolveApiBaseUrl('https://api.university.edu/api/', false)).toBe('https://api.university.edu/api/')
   })
 
   it('handles valid registration and distinguishes connectivity, CORS, validation, and server errors', async () => {
@@ -1070,5 +1073,187 @@ describe('sign-in experience', () => {
       expect(alert).toHaveTextContent(testCase.expected)
       expect(alert.textContent).not.toContain('<html>')
     }
+  })
+
+  it('shows remaining attempts, enforces live 30s cooldown countdown, respects Retry-After, preserves inputs, and syncs across refresh', async () => {
+    vi.useFakeTimers()
+    try {
+      // 1. Initial load fetches backend status (no cooldown)
+      window.history.replaceState({}, '', '/register')
+      api.get.mockResolvedValueOnce({ data: { cooldown_active: false, retry_after: 0, remaining_attempts: 3 } })
+      const view1 = render(<BrowserRouter><App /></BrowserRouter>)
+      await act(async () => { await Promise.resolve() })
+
+      fireEvent.change(screen.getByLabelText('First name'), { target: { value: 'Asha' } })
+      fireEvent.change(screen.getByLabelText('Last name'), { target: { value: 'Patel' } })
+      fireEvent.change(screen.getByLabelText('Username'), { target: { value: 'asha_patel' } })
+      fireEvent.change(screen.getByLabelText('Official email'), { target: { value: 'asha@university.edu' } })
+      fireEvent.change(screen.getByLabelText('Employee code'), { target: { value: 'FAC808' } })
+      fireEvent.change(screen.getByLabelText('Department'), { target: { value: 'Physics' } })
+      fireEvent.change(screen.getByLabelText(/Password/i), { target: { value: 'short' } })
+
+      const submitForm = () => fireEvent.submit(screen.getByRole('button', { name: /Create account|Creating account|Try again/i }).closest('form'))
+
+      // Attempt 1 & 2 failed -> remaining attempts shown, inputs preserved
+      api.post.mockRejectedValueOnce({
+        response: { status: 400, data: { password: ['Ensure this field has at least 12 characters.'], remaining_attempts: 2, cooldown_active: false } },
+      })
+      await act(async () => { submitForm(); await Promise.resolve() })
+      expect(screen.getByRole('alert')).toHaveTextContent('2 attempts remaining.')
+      expect(screen.getByLabelText('Username')).toHaveValue('asha_patel')
+
+      api.post.mockRejectedValueOnce({
+        response: { status: 400, data: { password: ['Ensure this field has at least 12 characters.'], remaining_attempts: 1, cooldown_active: false } },
+      })
+      await act(async () => { submitForm(); await Promise.resolve() })
+      expect(screen.getByRole('alert')).toHaveTextContent('1 attempt remaining.')
+
+      // Duplicate submission prevented while request is in flight
+      let resolvePending
+      api.post.mockImplementationOnce(() => new Promise((resolve) => { resolvePending = resolve }))
+      await act(async () => { submitForm() })
+      await act(async () => { submitForm() })
+      expect(api.post).toHaveBeenCalledTimes(3)
+      await act(async () => {
+        resolvePending({ data: { detail: 'temporary' } })
+        await Promise.resolve()
+      })
+
+      // 3rd failed attempt triggers 30s cooldown and disables Create account button
+      api.post.mockRejectedValueOnce({
+        response: {
+          status: 400,
+          headers: { 'retry-after': '30' },
+          data: {
+            password: ['Ensure this field has at least 12 characters.'],
+            remaining_attempts: 0,
+            cooldown_active: true,
+            retry_after: 30,
+          },
+        },
+      })
+      await act(async () => { submitForm(); await Promise.resolve() })
+      expect(screen.getByRole('alert')).toHaveTextContent('Too many registration attempts. Please try again in 30 seconds.')
+      expect(screen.getByRole('button', { name: /Try again in 30s/i })).toBeDisabled()
+      expect(screen.getByLabelText('Username')).toHaveValue('asha_patel')
+
+      // Countdown updates every second and automatically enables when expired
+      await act(async () => { vi.advanceTimersByTime(1000) })
+      expect(screen.getByRole('alert')).toHaveTextContent('Too many registration attempts. Please try again in 29 seconds.')
+      await act(async () => { vi.advanceTimersByTime(29000) })
+      expect(screen.getByRole('button', { name: /Create account/i })).toBeEnabled()
+      view1.unmount()
+
+      // 2. Refresh restores authoritative backend cooldown
+      api.get.mockResolvedValueOnce({
+        data: { cooldown_active: true, retry_after: 18 },
+        headers: { 'retry-after': '18' },
+      })
+      const view2 = render(<BrowserRouter><App /></BrowserRouter>)
+      await act(async () => { await Promise.resolve() })
+      expect(screen.getByRole('alert')).toHaveTextContent('Too many registration attempts. Please try again in 18 seconds.')
+      expect(screen.getByRole('button', { name: /Try again in 18s/i })).toBeDisabled()
+      view2.unmount()
+
+      // 3. Uses server-provided Retry-After (e.g. 45s) on HTTP 429
+      api.get.mockResolvedValueOnce({ data: { cooldown_active: false, retry_after: 0 } })
+      render(<BrowserRouter><App /></BrowserRouter>)
+      await act(async () => { await Promise.resolve() })
+      api.post.mockRejectedValueOnce({
+        response: {
+          status: 429,
+          headers: { 'retry-after': '45' },
+          data: { detail: 'Too many registration attempts. Please try again in 45 seconds.' },
+        },
+      })
+      await act(async () => { submitForm(); await Promise.resolve() })
+      expect(screen.getByRole('alert')).toHaveTextContent('Too many registration attempts. Please try again in 45 seconds.')
+      expect(screen.getByRole('button', { name: /Try again in 45s/i })).toBeDisabled()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('supports adding custom category EXTRA, catching malformed JSON, approving policy, and selecting EXTRA in activities', async () => {
+    const baseRules = Object.fromEntries(
+      ['PUBLICATION', 'BOOK', 'SEMINAR', 'FDP', 'PROJECT', 'TEACHING', 'PATENT', 'AWARD', 'SERVICE', 'OTHER'].map(
+        (cat) => [cat, { points_per_item: 5, max_points: null, is_enabled: true }],
+      ),
+    )
+
+    // 1. Admin adds EXTRA, tests malformed JSON rejection, and approves policy on /criteria
+    localStorage.setItem('access_token', 'admin-token')
+    window.history.replaceState({}, '', '/criteria')
+    api.get.mockImplementation((url) => {
+      if (url === 'auth/me/') return Promise.resolve({ data: { id: 1, username: 'admin', role: 'ADMIN' } })
+      if (url === 'notifications/') return Promise.resolve({ data: { count: 0, unread_count: 0, results: [] } })
+      if (url === 'periods/') return Promise.resolve({ data: { results: [{ id: 8, name: 'Academic Year 2028-29', is_active: true }] } })
+      if (url === 'policies/') {
+        return Promise.resolve({
+          data: { results: [{ id: 7, period: 8, version: 2, status: 'DRAFT', rules: baseRules }] },
+        })
+      }
+      return Promise.reject(new Error(`Unexpected GET ${url}`))
+    })
+    api.post.mockImplementation((url, payload) => {
+      if (url === 'policies/7/approve/') {
+        return Promise.resolve({
+          data: { id: 7, period: 8, version: 2, status: 'APPROVED', approved_by: 1, rules: payload.rules },
+        })
+      }
+      return Promise.reject(new Error(`Unexpected POST ${url}`))
+    })
+
+    const user = userEvent.setup()
+    const { unmount } = render(<BrowserRouter><App /></BrowserRouter>)
+
+    await user.click(await screen.findByRole('button', { name: 'View / edit' }))
+    await user.type(screen.getByLabelText('Custom category code'), 'EXTRA')
+    await user.type(screen.getByLabelText('Custom category label'), 'Extra Contribution')
+    await user.click(screen.getByRole('button', { name: 'Add custom category' }))
+    expect(await screen.findByText(/Added custom category "EXTRA"/i)).toBeVisible()
+
+    // Malformed JSON shows validation alert instead of calling approve endpoint
+    const textarea = screen.getByLabelText('Policy rules (JSON)')
+    fireEvent.change(textarea, { target: { value: '{malformed json' } })
+    await user.click(screen.getByRole('button', { name: 'Approve & lock' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('Policy rules must be valid JSON.')
+    expect(api.post).not.toHaveBeenCalled()
+
+    // Valid JSON with EXTRA approves cleanly
+    const validRules = {
+      ...baseRules,
+      EXTRA: { label: 'Extra Contribution', points_per_item: 4, max_points: 8, is_enabled: true },
+    }
+    fireEvent.change(textarea, { target: { value: JSON.stringify(validRules, null, 2) } })
+    await user.click(screen.getByRole('button', { name: 'Approve & lock' }))
+    expect(await screen.findByText('Policy approved and locked for this appraisal version.')).toBeVisible()
+    expect(api.post).toHaveBeenCalledWith('policies/7/approve/', { rules: validRules })
+    unmount()
+
+    // 2. Faculty sees dynamic EXTRA option in Activities category selector
+    vi.clearAllMocks()
+    localStorage.setItem('access_token', 'faculty-token')
+    window.history.replaceState({}, '', '/activities')
+    api.get.mockImplementation((url) => {
+      if (url === 'auth/me/') return Promise.resolve({ data: { id: 3, username: 'faculty', role: 'FACULTY' } })
+      if (url === 'notifications/') return Promise.resolve({ data: { count: 0, unread_count: 0, results: [] } })
+      if (url === 'activities/') return Promise.resolve({ data: { results: [] } })
+      if (url === 'submissions/') return Promise.resolve({ data: { results: [] } })
+      if (url === 'periods/') return Promise.resolve({ data: { results: [{ id: 8, name: 'Academic Year 2028-29', is_active: true }] } })
+      if (url === 'criteria/categories/') {
+        return Promise.resolve({
+          data: [
+            { category: 'PUBLICATION', label: 'Research publication', is_custom: false },
+            { category: 'EXTRA', label: 'Extra Contribution', is_custom: true },
+          ],
+        })
+      }
+      return Promise.reject(new Error(`Unexpected GET ${url}`))
+    })
+
+    render(<BrowserRouter><App /></BrowserRouter>)
+    await user.click(await screen.findByRole('button', { name: /Add activity/i }))
+    expect(await screen.findByRole('option', { name: 'Extra Contribution' })).toBeInTheDocument()
   })
 })

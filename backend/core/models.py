@@ -6,6 +6,105 @@ from django.core.exceptions import ValidationError
 from django.core.serializers.json import DjangoJSONEncoder
 from django.utils import timezone
 import json
+import math
+import re
+from decimal import Decimal
+
+
+CUSTOM_CATEGORY_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,29}$")
+
+
+def validate_category_code(value):
+    code = str(value or "")
+    if not CUSTOM_CATEGORY_RE.fullmatch(code):
+        raise ValidationError(
+            f"Invalid category identifier '{code}'. Use 2-30 uppercase letters, digits, or underscores starting with a letter."
+        )
+    return code
+
+
+def format_category_label(category, custom_label=""):
+    cleaned = str(custom_label or "").strip()
+    if cleaned:
+        return cleaned
+    predefined = PREDEFINED_CATEGORY_LABELS.get(category)
+    if predefined:
+        return predefined
+    return str(category or "").replace("_", " ").title()
+
+
+def validate_policy_rules(rules, *, require_all_predefined=False):
+    if not isinstance(rules, dict):
+        raise ValidationError({"rules": "Rules must be an object keyed by activity category."})
+
+    known_categories = set(PREDEFINED_CATEGORY_LABELS)
+    supported_fields = {"points_per_item", "max_points", "is_enabled", "label"}
+    seen_case_insensitive = {}
+
+    for category, rule in rules.items():
+        code = str(category) if category is not None else ""
+        ci_key = code.strip().upper()
+        if ci_key in seen_case_insensitive:
+            raise ValidationError(
+                {"rules": f"Duplicate category identifier '{code}' conflicts with '{seen_case_insensitive[ci_key]}'."}
+            )
+        seen_case_insensitive[ci_key] = code
+
+        if not CUSTOM_CATEGORY_RE.fullmatch(code):
+            raise ValidationError(
+                {"rules": f"Invalid category identifier '{code}'. Use 2-30 uppercase letters, digits, or underscores starting with a letter."}
+            )
+        if not isinstance(rule, dict):
+            raise ValidationError({"rules": f"Invalid appraisal rule for {code}."})
+        if set(rule) - supported_fields:
+            raise ValidationError({"rules": f"{code} contains unsupported rule fields."})
+
+        if "label" in rule and rule["label"] is not None:
+            if not isinstance(rule["label"], str) or len(rule["label"].strip()) > 120:
+                raise ValidationError({"rules": f"{code} label must be text up to 120 characters."})
+
+        enabled = rule.get("is_enabled", True)
+        if not isinstance(enabled, bool):
+            raise ValidationError({"rules": f"{code} is_enabled must be a boolean."})
+
+        points = rule.get("points_per_item")
+        if (
+            isinstance(points, bool)
+            or not isinstance(points, (int, float, Decimal))
+            or (isinstance(points, float) and not math.isfinite(points))
+            or points < 0
+        ):
+            raise ValidationError(
+                {"rules": f"{code} must have non-negative points_per_item."}
+            )
+
+        cap = rule.get("max_points")
+        if cap is not None and (
+            isinstance(cap, bool)
+            or not isinstance(cap, (int, float, Decimal))
+            or (isinstance(cap, float) and not math.isfinite(cap))
+            or cap < 0
+        ):
+            raise ValidationError(
+                {"rules": f"{code} max_points must be non-negative or null."}
+            )
+
+        if (
+            enabled
+            and cap is not None
+            and Decimal(str(points)) > 0
+            and Decimal(str(cap)) < Decimal(str(points))
+        ):
+            raise ValidationError(
+                {"rules": f"{code} max_points cannot be less than points_per_item."}
+            )
+
+    if require_all_predefined:
+        missing = sorted(known_categories - set(rules))
+        if missing:
+            raise ValidationError(
+                {"rules": f"Approved policy must explicitly define every predefined activity category (missing: {', '.join(missing)})."}
+            )
 
 
 class User(AbstractUser):
@@ -199,7 +298,7 @@ class Activity(models.Model):
         REJECTED = "REJECTED", "Rejected"
 
     faculty = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="activities")
-    category = models.CharField(max_length=20, choices=Category.choices)
+    category = models.CharField(max_length=30)
     title = models.CharField(max_length=300)
     description = models.TextField(blank=True)
     activity_date = models.DateField(default=timezone.localdate)
@@ -218,6 +317,25 @@ class Activity(models.Model):
 
     class Meta:
         ordering = ["-activity_date", "-created_at"]
+
+    def get_category_display(self):
+        predefined = PREDEFINED_CATEGORY_LABELS.get(self.category)
+        if predefined:
+            return predefined
+        criterion_label = (
+            AppraisalCriterion.objects.filter(category=self.category)
+            .values_list("label", flat=True)
+            .first()
+        )
+        if criterion_label:
+            return format_category_label(self.category, criterion_label)
+        for policy in AppraisalPolicy.objects.filter(
+            status=AppraisalPolicy.Status.APPROVED
+        ).order_by("-approved_at", "-id"):
+            rule = policy.rules.get(self.category) if isinstance(policy.rules, dict) else None
+            if isinstance(rule, dict) and rule.get("label"):
+                return format_category_label(self.category, rule.get("label"))
+        return format_category_label(self.category)
 
     def __str__(self):
         return f"{self.title} ? {self.faculty}"
@@ -347,8 +465,12 @@ class EvidenceDocument(models.Model):
         super().save(*args, **kwargs)
 
 
+PREDEFINED_CATEGORY_LABELS = dict(Activity.Category.choices)
+
+
 class AppraisalCriterion(models.Model):
-    category = models.CharField(max_length=20, choices=Activity.Category.choices, unique=True)
+    category = models.CharField(max_length=30, unique=True)
+    label = models.CharField(max_length=120, blank=True)
     points_per_item = models.DecimalField(max_digits=7, decimal_places=2, default=0)
     max_points = models.DecimalField(max_digits=7, decimal_places=2, null=True, blank=True)
     description = models.CharField(max_length=250, blank=True)
@@ -357,14 +479,30 @@ class AppraisalCriterion(models.Model):
     class Meta:
         ordering = ["category"]
 
+    def get_category_display(self):
+        return format_category_label(self.category, self.label)
+
     def clean(self):
         errors = {}
+        self.category = (self.category or "").strip()
+        self.label = (self.label or "").strip()
+        try:
+            validate_category_code(self.category)
+        except ValidationError as exc:
+            errors["category"] = exc.messages[0]
+        if not errors.get("category"):
+            conflict = type(self).objects.filter(category__iexact=self.category)
+            if self.pk:
+                conflict = conflict.exclude(pk=self.pk)
+            if conflict.exists():
+                errors["category"] = "An appraisal criterion with this category identifier already exists."
         if self.points_per_item is None or self.points_per_item < 0:
             errors["points_per_item"] = "Points per item must be zero or greater."
         if self.max_points is not None and self.max_points < 0:
             errors["max_points"] = "Maximum category score must be zero or greater, or left blank for no limit."
         if (
-            not errors
+            "points_per_item" not in errors
+            and "max_points" not in errors
             and self.is_enabled
             and self.max_points is not None
             and self.points_per_item is not None
@@ -415,60 +553,17 @@ class AppraisalPolicy(models.Model):
         ]
 
     def clean(self):
-        import math
-        from decimal import Decimal
-
         if self.version < 1:
             raise ValidationError({"version": "Policy version must be positive."})
-        if not isinstance(self.rules, dict):
-            raise ValidationError({"rules": "Rules must be an object keyed by activity category."})
-        known_categories = {value for value, _ in Activity.Category.choices}
-        for category, rule in self.rules.items():
-            if category not in known_categories or not isinstance(rule, dict):
-                raise ValidationError({"rules": f"Invalid appraisal rule for {category}."})
-            if set(rule) - {"points_per_item", "max_points", "is_enabled"}:
-                raise ValidationError({"rules": f"{category} contains unsupported rule fields."})
-            enabled = rule.get("is_enabled", True)
-            if not isinstance(enabled, bool):
-                raise ValidationError({"rules": f"{category} is_enabled must be a boolean."})
-            points = rule.get("points_per_item")
-            if (
-                isinstance(points, bool)
-                or not isinstance(points, (int, float, Decimal))
-                or (isinstance(points, float) and not math.isfinite(points))
-                or points < 0
-            ):
-                raise ValidationError(
-                    {"rules": f"{category} must have non-negative points_per_item."}
-                )
-            cap = rule.get("max_points")
-            if cap is not None and (
-                isinstance(cap, bool)
-                or not isinstance(cap, (int, float, Decimal))
-                or (isinstance(cap, float) and not math.isfinite(cap))
-                or cap < 0
-            ):
-                raise ValidationError(
-                    {"rules": f"{category} max_points must be non-negative or null."}
-                )
-            if (
-                enabled
-                and cap is not None
-                and Decimal(str(points)) > 0
-                and Decimal(str(cap)) < Decimal(str(points))
-            ):
-                raise ValidationError(
-                    {"rules": f"{category} max_points cannot be less than points_per_item."}
-                )
+        validate_policy_rules(
+            self.rules,
+            require_all_predefined=(self.status == self.Status.APPROVED),
+        )
         if self.status == self.Status.APPROVED and (
             self.approved_by_id is None or self.approved_at is None
         ):
             raise ValidationError(
                 "Approved policies require an approving administrator and approval timestamp."
-            )
-        if self.status == self.Status.APPROVED and set(self.rules) != known_categories:
-            raise ValidationError(
-                {"rules": "Approved policy must explicitly define every activity category."}
             )
 
     def save(self, *args, **kwargs):

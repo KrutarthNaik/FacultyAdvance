@@ -1,12 +1,18 @@
 import axios from 'axios'
 
-export function resolveApiBaseUrl(rawUrl = import.meta.env.VITE_API_URL) {
+export function resolveApiBaseUrl(
+  rawUrl = import.meta.env.VITE_API_URL,
+  isDev = import.meta.env.DEV,
+) {
   const trimmed = String(rawUrl || '').trim()
   if (!trimmed) {
     return '/api/'
   }
   if (/^https?:\/\//i.test(trimmed)) {
     const parsed = new URL(trimmed)
+    if (isDev && (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost')) {
+      return '/api/'
+    }
     if (!parsed.pathname || parsed.pathname === '/') {
       parsed.pathname = '/api/'
     } else if (!parsed.pathname.endsWith('/')) {

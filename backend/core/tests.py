@@ -775,7 +775,7 @@ class PolicyApiTests(APITestCase):
             {
                 "period": self.period.pk,
                 "version": 1,
-                "rules": {"NOT_A_CATEGORY": {"points_per_item": 3}},
+                "rules": {"invalid category!": {"points_per_item": 3}},
             },
             format="json",
         )
@@ -783,6 +783,230 @@ class PolicyApiTests(APITestCase):
         self.assertEqual(response.status_code, 400)
         self.assertIn("rules", response.data)
         self.assertFalse(AppraisalPolicy.objects.exists())
+
+    def test_save_approve_and_score_custom_category_extra_with_caps_and_history_preservation(self):
+        faculty = User.objects.create_user(
+            username="extra_faculty",
+            password="Faculty-password-123!",
+            role=User.Role.FACULTY,
+            department="Physics",
+            employee_code="EXT001",
+            email_verified=True,
+        )
+        hod = User.objects.create_user(
+            username="extra_hod",
+            password="Hod-password-123!",
+            role=User.Role.HOD,
+            department="Physics",
+            employee_code="HODEXT1",
+            email_verified=True,
+        )
+        base_rules = {
+            cat: {"points_per_item": 5, "max_points": 20, "is_enabled": True}
+            for cat, _ in Activity.Category.choices
+        }
+
+        # Version 1 approved with predefined categories only, and faculty submits appraisal
+        v1 = self.client.post(
+            "/api/policies/",
+            {"period": self.period.pk, "version": 1, "rules": base_rules},
+            format="json",
+        )
+        self.assertEqual(v1.status_code, 201)
+        self.assertEqual(
+            self.client.post(f"/api/policies/{v1.data['id']}/approve/").status_code,
+            200,
+        )
+
+        pub = Activity.objects.create(
+            faculty=faculty,
+            category=Activity.Category.PUBLICATION,
+            title="Predefined publication",
+            activity_date=date(2026, 5, 1),
+            verification_status=Activity.Verification.VERIFIED,
+        )
+        self.client.force_authenticate(faculty)
+        # Unknown unconfigured category cannot be submitted yet
+        unconfigured = self.client.post(
+            "/api/activities/",
+            {
+                "category": "EXTRA",
+                "title": "Unconfigured extra activity",
+                "activity_date": "2026-06-01",
+            },
+            format="json",
+        )
+        self.assertEqual(unconfigured.status_code, 400)
+        self.assertIn("category", unconfigured.data)
+
+        sub_v1 = self.client.post(
+            "/api/submissions/submit/",
+            {"faculty_statement": "V1 submission"},
+            format="json",
+        )
+        self.assertEqual(sub_v1.status_code, 201)
+        self.assertEqual(sub_v1.data["score_snapshot"]["total_score"], "5")
+
+        # Admin creates Version 2 draft, saves custom EXTRA category with cap, and approves
+        self.client.force_authenticate(self.admin)
+        v2 = self.client.post(
+            "/api/policies/",
+            {"period": self.period.pk, "version": 2, "rules": {}},
+            format="json",
+        )
+        self.assertEqual(v2.status_code, 201)
+        v2_id = v2.data["id"]
+
+        rules_with_extra = {
+            **base_rules,
+            "EXTRA": {
+                "label": "Extra Academic Contribution",
+                "points_per_item": 4,
+                "max_points": 8,
+                "is_enabled": True,
+            },
+        }
+        saved = self.client.patch(
+            f"/api/policies/{v2_id}/",
+            {"rules": rules_with_extra},
+            format="json",
+        )
+        self.assertEqual(saved.status_code, 200)
+        self.assertIn("EXTRA", saved.data["rules"])
+
+        # Unauthorized faculty and HOD cannot approve
+        for non_admin in (faculty, hod):
+            self.client.force_authenticate(non_admin)
+            forbidden = self.client.post(f"/api/policies/{v2_id}/approve/")
+            self.assertEqual(forbidden.status_code, 403)
+
+        self.client.force_authenticate(self.admin)
+        approved = self.client.post(f"/api/policies/{v2_id}/approve/")
+        self.assertEqual(approved.status_code, 200)
+        self.assertEqual(approved.data["status"], AppraisalPolicy.Status.APPROVED)
+        self.assertTrue(
+            AuditEvent.objects.filter(
+                event_type="appraisal_policy_approved",
+                object_id=str(v2_id),
+            ).exists()
+        )
+
+        # Approved policy cannot be modified or re-approved
+        self.assertEqual(
+            self.client.patch(
+                f"/api/policies/{v2_id}/",
+                {"rules": base_rules},
+                format="json",
+            ).status_code,
+            400,
+        )
+        self.assertEqual(self.client.post(f"/api/policies/{v2_id}/approve/").status_code, 400)
+
+        # Historical v1 submission keeps its v1 policy and total score unchanged
+        historical_sub = AppraisalSubmission.objects.get(pk=sub_v1.data["id"])
+        self.assertEqual(historical_sub.policy.version, 1)
+        self.assertEqual(historical_sub.score_snapshot["total_score"], "5")
+
+        faculty2 = User.objects.create_user(
+            username="extra_faculty_two",
+            password="Faculty-password-123!",
+            role=User.Role.FACULTY,
+            department="Physics",
+            employee_code="EXT002",
+            email_verified=True,
+        )
+        Activity.objects.create(
+            faculty=faculty2,
+            category=Activity.Category.PUBLICATION,
+            title="Predefined publication two",
+            activity_date=date(2026, 5, 2),
+            verification_status=Activity.Verification.VERIFIED,
+        )
+
+        # Second faculty submits EXTRA activities via dynamic category list & HOD verifies them
+        self.client.force_authenticate(faculty2)
+        cat_res = self.client.get("/api/criteria/categories/")
+        self.assertEqual(cat_res.status_code, 200)
+        extra_meta = next(row for row in cat_res.data if row["category"] == "EXTRA")
+        self.assertEqual(extra_meta["label"], "Extra Academic Contribution")
+        self.assertTrue(extra_meta["is_custom"])
+
+        created_ids = []
+        for idx in range(1, 4):
+            act = self.client.post(
+                "/api/activities/",
+                {
+                    "category": "EXTRA",
+                    "title": f"Extra contribution {idx}",
+                    "activity_date": f"2026-07-0{idx}",
+                },
+                format="json",
+            )
+            self.assertEqual(act.status_code, 201)
+            self.assertEqual(act.data["category_label"], "Extra Academic Contribution")
+            created_ids.append(act.data["id"])
+
+        self.client.force_authenticate(hod)
+        for act_id in created_ids:
+            vres = self.client.post(
+                f"/api/activities/{act_id}/verify/",
+                {"verification_status": "VERIFIED"},
+                format="json",
+            )
+            self.assertEqual(vres.status_code, 200)
+
+        # Scoring calculates 3 * 4 = 12 capped at max_points = 8 + 5 (PUBLICATION) = 13
+        self.client.force_authenticate(faculty2)
+        score_res = self.client.get("/api/score/")
+        self.assertEqual(score_res.status_code, 200)
+        extra_row = next(row for row in score_res.data["breakdown"] if row["category"] == "EXTRA")
+        self.assertEqual(extra_row["label"], "Extra Academic Contribution")
+        self.assertEqual(extra_row["raw_subtotal"], "12")
+        self.assertEqual(extra_row["max_points"], "8")
+        self.assertTrue(extra_row["is_capped"])
+        self.assertEqual(extra_row["subtotal"], "8")
+        self.assertEqual(score_res.data["total_score"], "13")
+        historical_sub.refresh_from_db()
+        self.assertEqual(historical_sub.score_snapshot["total_score"], "5")
+
+    def test_invalid_policy_definitions_and_malformed_json_return_400_atomically(self):
+        # Malformed JSON payload returns 400 (never 500)
+        malformed = self.client.post(
+            "/api/policies/",
+            "{not valid json",
+            content_type="application/json",
+        )
+        self.assertEqual(malformed.status_code, 400)
+
+        # Invalid custom definitions rejected with 400
+        bad_payloads = [
+            {"EXTRA": {"points_per_item": -2}},
+            {"EXTRA": {"points_per_item": 5, "max_points": 2}},
+            {"extra_lower": {"points_per_item": 5}},
+            {"EXTRA": {"points_per_item": 5}, "extra": {"points_per_item": 3}},
+        ]
+        for bad_rules in bad_payloads:
+            res = self.client.post(
+                "/api/policies/",
+                {"period": self.period.pk, "version": 1, "rules": bad_rules},
+                format="json",
+            )
+            self.assertEqual(res.status_code, 400)
+            self.assertIn("rules", res.data)
+
+        # Missing predefined categories on approve returns 400 (not 500) and stays DRAFT
+        draft = AppraisalPolicy.objects.create(
+            period=self.period,
+            version=1,
+            rules={"EXTRA": {"points_per_item": 5, "max_points": 10}},
+            status=AppraisalPolicy.Status.DRAFT,
+        )
+        incomplete_approve = self.client.post(f"/api/policies/{draft.pk}/approve/")
+        self.assertEqual(incomplete_approve.status_code, 400)
+        self.assertIn("rules", incomplete_approve.data)
+        draft.refresh_from_db()
+        self.assertEqual(draft.status, AppraisalPolicy.Status.DRAFT)
+        self.assertIsNone(draft.approved_at)
 
 class DataRetentionTests(TestCase):
     @override_settings(NOTIFICATION_RETENTION_DAYS=30)
@@ -1100,6 +1324,172 @@ class AccountSecurityWorkflowTests(APITestCase):
             post_res.headers.get("Access-Control-Allow-Origin"),
             "http://localhost:5173",
         )
+
+    @patch("core.views.time.time")
+    def test_registration_failed_attempt_limit_cooldown_refresh_and_expiry(self, mock_time):
+        now = 1_700_000_000.0
+        mock_time.return_value = now
+        invalid_payload = {
+            "username": "cooldown_faculty",
+            "email": "cooldown@example.edu",
+            "first_name": "Cooldown",
+            "last_name": "Tester",
+            "password": "short",
+            "employee_code": "CD001",
+            "department": "Physics",
+        }
+        valid_payload = {
+            **invalid_payload,
+            "password": "CooldownStrongPass123!",
+        }
+
+        first = self.client.post("/api/auth/register/", invalid_payload, format="json")
+        self.assertEqual(first.status_code, 400)
+        self.assertEqual(first.data["failed_attempts"], 1)
+        self.assertEqual(first.data["remaining_attempts"], 2)
+        self.assertFalse(first.data["cooldown_active"])
+
+        second = self.client.post("/api/auth/register/", invalid_payload, format="json")
+        self.assertEqual(second.status_code, 400)
+        self.assertEqual(second.data["failed_attempts"], 2)
+        self.assertEqual(second.data["remaining_attempts"], 1)
+        self.assertFalse(second.data["cooldown_active"])
+
+        third = self.client.post("/api/auth/register/", invalid_payload, format="json")
+        self.assertEqual(third.status_code, 400)
+        self.assertEqual(third.data["failed_attempts"], 3)
+        self.assertEqual(third.data["remaining_attempts"], 0)
+        self.assertTrue(third.data["cooldown_active"])
+        self.assertEqual(third.data["retry_after"], 30)
+        self.assertEqual(third.headers.get("Retry-After"), "30")
+
+        mock_time.return_value = now + 10.0
+        fourth = self.client.post("/api/auth/register/", valid_payload, format="json")
+        self.assertEqual(fourth.status_code, 429)
+        self.assertEqual(fourth.headers.get("Retry-After"), "20")
+        self.assertEqual(fourth.data["remaining_seconds"], 20)
+        self.assertTrue(fourth.data["cooldown_active"])
+
+        mock_time.return_value = now + 15.0
+        refreshed = self.client.get("/api/auth/register/")
+        self.assertEqual(refreshed.status_code, 200)
+        self.assertTrue(refreshed.data["cooldown_active"])
+        self.assertEqual(refreshed.data["retry_after"], 15)
+        self.assertEqual(refreshed.headers.get("Retry-After"), "15")
+
+        blocked_after_refresh = self.client.post("/api/auth/register/", valid_payload, format="json")
+        self.assertEqual(blocked_after_refresh.status_code, 429)
+
+        mock_time.return_value = now + 30.0
+        expired_status = self.client.get("/api/auth/register/")
+        self.assertEqual(expired_status.status_code, 200)
+        self.assertFalse(expired_status.data["cooldown_active"])
+        self.assertEqual(expired_status.data["failed_attempts"], 0)
+        self.assertEqual(expired_status.data["remaining_attempts"], 3)
+
+        recovered = self.client.post("/api/auth/register/", valid_payload, format="json")
+        self.assertEqual(recovered.status_code, 201)
+
+    def test_successful_registration_resets_attempt_counter_and_isolates_clients(self):
+        client_a_invalid = {
+            "username": "client_a",
+            "email": "client_a@example.edu",
+            "first_name": "Client",
+            "last_name": "Alpha",
+            "password": "weak",
+            "employee_code": "CA001",
+            "department": "Physics",
+        }
+        client_a_valid = {
+            **client_a_invalid,
+            "password": "ClientAlphaStrong123!",
+        }
+        client_b_invalid = {
+            "username": "client_b",
+            "email": "client_b@example.edu",
+            "first_name": "Client",
+            "last_name": "Beta",
+            "password": "weak",
+            "employee_code": "CB001",
+            "department": "Chemistry",
+        }
+
+        for expected_remaining in (2, 1):
+            fail_a = self.client.post(
+                "/api/auth/register/",
+                client_a_invalid,
+                format="json",
+                REMOTE_ADDR="10.0.0.10",
+            )
+            self.assertEqual(fail_a.status_code, 400)
+            self.assertEqual(fail_a.data["remaining_attempts"], expected_remaining)
+
+        status_b = self.client.get("/api/auth/register/", REMOTE_ADDR="10.0.0.20")
+        self.assertEqual(status_b.status_code, 200)
+        self.assertEqual(status_b.data["remaining_attempts"], 3)
+        self.assertFalse(status_b.data["cooldown_active"])
+
+        fail_b = self.client.post(
+            "/api/auth/register/",
+            client_b_invalid,
+            format="json",
+            REMOTE_ADDR="10.0.0.20",
+        )
+        self.assertEqual(fail_b.status_code, 400)
+        self.assertEqual(fail_b.data["remaining_attempts"], 2)
+
+        success_a = self.client.post(
+            "/api/auth/register/",
+            client_a_valid,
+            format="json",
+            REMOTE_ADDR="10.0.0.10",
+        )
+        self.assertEqual(success_a.status_code, 201)
+
+        reset_a = self.client.get("/api/auth/register/", REMOTE_ADDR="10.0.0.10")
+        self.assertEqual(reset_a.status_code, 200)
+        self.assertEqual(reset_a.data["failed_attempts"], 0)
+        self.assertEqual(reset_a.data["remaining_attempts"], 3)
+
+    @patch("core.views.time.time")
+    def test_existing_login_and_email_verification_unaffected_by_registration_cooldown(self, mock_time):
+        mock_time.return_value = 1_700_000_500.0
+        unverified_user = User.objects.create_user(
+            username="pending_verify_user",
+            email="pending.verify@example.edu",
+            password="ExistingStrongPass123!",
+            role=User.Role.FACULTY,
+            email_verified=False,
+        )
+        token = signing.dumps(
+            {"user_id": unverified_user.pk, "email": unverified_user.email},
+            salt="facultyadvance.email-verification",
+        )
+
+        invalid_payload = {
+            "username": "spam_reg",
+            "email": "spam_reg@example.edu",
+            "first_name": "Spam",
+            "last_name": "Reg",
+            "password": "bad",
+            "employee_code": "SP001",
+            "department": "Physics",
+        }
+        for _ in range(3):
+            self.client.post("/api/auth/register/", invalid_payload, format="json")
+        blocked = self.client.post("/api/auth/register/", invalid_payload, format="json")
+        self.assertEqual(blocked.status_code, 429)
+
+        verify_res = self.client.post("/api/auth/verify-email/", {"token": token}, format="json")
+        self.assertEqual(verify_res.status_code, 200)
+
+        login_res = self.client.post(
+            "/api/auth/token/",
+            {"username": "pending_verify_user", "password": "ExistingStrongPass123!"},
+            format="json",
+        )
+        self.assertEqual(login_res.status_code, 200)
+        self.assertIn("access", login_res.data)
 
 
 class GoogleSSOWorkflowTests(APITestCase):
@@ -3436,10 +3826,10 @@ class ConfigurableAppraisalCriteriaTests(APITestCase):
         self.assertEqual(cap_lt_pts.status_code, 400)
         self.assertIn("max_points", cap_lt_pts.data)
 
-        # Invalid category
+        # Invalid category identifier
         bad_cat = self.client.post(
             "/api/criteria/",
-            {"category": "INVALID_CAT", "points_per_item": "5.00"},
+            {"category": "invalid category!", "points_per_item": "5.00"},
             format="json",
         )
         self.assertEqual(bad_cat.status_code, 400)
