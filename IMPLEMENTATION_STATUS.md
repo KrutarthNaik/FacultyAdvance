@@ -1,6 +1,11 @@
 # Implementation Status — FacultyAdvance
 
 ## Features Implemented
+- **Administrator-Controlled Appraisal Period Management (`/administration`):**
+  - Extended `AppraisalPeriod` (`backend/core/models.py`, migration `0016`) with `is_archived` and `archived_at` plus clean validation forbidding active archived periods.
+  - Added transactional `delete_or_archive_appraisal_period()` and archived-period activation guard in `activate_appraisal_period()` (`backend/core/services.py`): unused periods are permanently deleted, referenced periods (with submissions or policies) are archived preserving historical records, and removing an active period requires selecting a replacement period or explicitly confirming a no-active-period state.
+  - Exposed `is_archived`, `archived_at`, `submission_count`, and `policy_count` on `PeriodSerializer` (`backend/core/serializers.py`) and added admin-only `DELETE /api/periods/{id}/` (`PeriodViewSet.destroy`, `backend/core/views.py`).
+  - Enhanced `AdminPeriodsTab` (`frontend/src/App.jsx`) with View/Edit/Delete/Activate row actions, period details dialog, active/inactive editing with date-change submission impact warning, activation and delete/archive confirmation dialogs, and `/criteria?period=` `Manage policies` links without allowing policy creation on the Periods page; filtered archived periods out of `CriteriaManagement` draft creation.
 - **Period Activation & Effective Policy Synchronization:**
   - Added shared `get_effective_policy()` (aliased by `get_approved_policy()`), `synchronize_period_effective_policy()`, and transactional `activate_appraisal_period()` (`backend/core/services.py`), using `select_for_update()` to resolve each period's single effective approved policy without generating drafts or reusing policies from unrelated periods.
   - Enabled approving drafts for both active and inactive periods (superseding prior effective policies only within that period), added `effective_policy_*` / `has_effective_policy` / `policy_warning` metadata on `PeriodSerializer`, concurrency-safe draft version allocation in `AppraisalPolicySerializer.create()`, synchronized `PeriodViewSet` (`activate`, `perform_create`, `perform_update`), HTTP `409` conflict guard on `ScoreView`, and active-period + effective-policy metadata on `DashboardView` (`backend/core/serializers.py`, `backend/core/views.py`).
@@ -81,6 +86,7 @@
   - Read-only `department` on self-service profile APIs (`/api/auth/me/`); admin-only updates via `/api/users/{id}/` with audit logging.
 
 ## Files Modified
+- *(Complete appraisal period management)* `backend/core/models.py`, `backend/core/migrations/0016_appraisalperiod_archived_at_and_more.py`, `backend/core/services.py`, `backend/core/serializers.py`, `backend/core/views.py`, `backend/core/tests.py` (`SingleActiveAppraisalPeriodTests`, `AppraisalPeriodManagementTests`), `frontend/src/App.jsx`, `frontend/src/App.test.jsx`, `IMPLEMENTATION_STATUS.md`.
 - *(Period-policy synchronization)* `backend/core/services.py`, `backend/core/serializers.py`, `backend/core/views.py`, `backend/core/tests.py` (`PolicyApiTests`, `PeriodPolicySynchronizationTests`), `frontend/src/App.jsx`, `frontend/src/App.test.jsx`, `IMPLEMENTATION_STATUS.md`.
 - *(Policy editing, revisions & safe deletion)* `backend/core/models.py`, `backend/core/migrations/0015_appraisalpolicy_parent_policy.py`, `backend/core/services.py`, `backend/core/serializers.py`, `backend/core/views.py`, `backend/core/tests.py` (`PolicyApiTests`), `frontend/src/App.jsx`, `frontend/src/App.test.jsx`, `IMPLEMENTATION_STATUS.md`.
 - *(Automatic policy activation)* `backend/core/models.py`, `backend/core/migrations/0014_appraisalpolicy_activated_at_and_more.py`, `backend/core/services.py`, `backend/core/serializers.py`, `backend/core/views.py`, `backend/core/tests.py` (`PolicyApiTests`), `frontend/src/App.jsx`, `frontend/src/App.test.jsx`, `IMPLEMENTATION_STATUS.md`.
@@ -103,6 +109,7 @@
 - `IMPLEMENTATION_STATUS.md`: Updated implementation status.
 
 ## Database Migrations
+- `core/migrations/0016_appraisalperiod_archived_at_and_more.py` (applied cleanly via `manage.py migrate`).
 - `core/migrations/0015_appraisalpolicy_parent_policy.py` (applied cleanly via `manage.py migrate`).
 - `core/migrations/0014_appraisalpolicy_activated_at_and_more.py` (applied cleanly via `manage.py migrate`).
 - `core/migrations/0013_appraisalcriterion_label_alter_activity_category_and_more.py` (applied cleanly via `manage.py migrate`).
@@ -110,6 +117,7 @@
 - `core/migrations/0011_alter_review_options.py` (applied cleanly via `manage.py migrate`).
 
 ## Tests Performed
+- **Complete appraisal period management (latest):** `manage.py check` — 0 issues; `manage.py makemigrations --check --dry-run` — no pending changes; `manage.py test core.tests.SingleActiveAppraisalPeriodTests core.tests.PeriodPolicySynchronizationTests core.tests.AppraisalPeriodManagementTests core.tests.PolicyApiTests core.tests.DatabaseMigrationTests` — 17/17 passed (`OK`); `npm --prefix FacultyAdvance\frontend test -- --run` — 22/22 passed (`App.test.jsx`); `npm --prefix FacultyAdvance\frontend run build` — Vite v5.4.21 built cleanly (`1643 modules transformed`, 0 errors).
 - **Period-policy synchronization (latest):** `manage.py check` — 0 issues; `manage.py makemigrations --check --dry-run` — no pending changes; `manage.py test core.tests.PolicyAndAuditTests core.tests.PolicyApiTests core.tests.SingleActiveAppraisalPeriodTests core.tests.ConfigurableAppraisalCriteriaTests core.tests.AppraisalScoreSnapshotTests core.tests.PeriodPolicySynchronizationTests` — 23/23 passed (`OK`); `npm --prefix FacultyAdvance\frontend test -- --run` — 21/21 passed (`App.test.jsx`); `npm --prefix FacultyAdvance\frontend run build` — Vite v5.4.21 built cleanly (`1643 modules transformed`, 0 errors).
 - **Policy editing, revisions & safe deletion (latest):** `manage.py check` — 0 issues; `manage.py makemigrations --check --dry-run` — no pending changes; `manage.py test core.tests.PolicyAndAuditTests core.tests.PolicyApiTests core.tests.ConfigurableAppraisalCriteriaTests core.tests.AppraisalScoreSnapshotTests core.tests.DatabaseMigrationTests` — 21/21 passed (`OK`); `npm --prefix FacultyAdvance\frontend test` — 20/20 passed (`App.test.jsx`); `npm --prefix FacultyAdvance\frontend run build` — Vite v5.4.21 built cleanly (`1643 modules transformed`, 0 errors).
 - **Automatic policy activation (latest):** `manage.py check` — 0 issues; `manage.py makemigrations --check --dry-run` — no pending changes; `manage.py test core.tests.PolicyAndAuditTests core.tests.PolicyApiTests core.tests.ConfigurableAppraisalCriteriaTests core.tests.AppraisalScoreSnapshotTests core.tests.DatabaseMigrationTests` — 20/20 passed (`OK`); `npm --prefix FacultyAdvance\frontend test` — 20/20 passed (`App.test.jsx`); `npm --prefix FacultyAdvance\frontend run build` — Vite v5.4.21 built cleanly (`1643 modules transformed`, 0 errors).

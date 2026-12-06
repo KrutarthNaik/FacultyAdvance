@@ -388,6 +388,10 @@ class ActivitySerializer(serializers.ModelSerializer):
 
 class PeriodSerializer(serializers.ModelSerializer):
     is_active = serializers.BooleanField(required=False, default=False)
+    is_archived = serializers.BooleanField(read_only=True)
+    archived_at = serializers.DateTimeField(read_only=True)
+    submission_count = serializers.SerializerMethodField()
+    policy_count = serializers.SerializerMethodField()
     effective_policy_id = serializers.SerializerMethodField()
     effective_policy_version = serializers.SerializerMethodField()
     effective_policy_activated_at = serializers.SerializerMethodField()
@@ -402,6 +406,10 @@ class PeriodSerializer(serializers.ModelSerializer):
             "start_date",
             "end_date",
             "is_active",
+            "is_archived",
+            "archived_at",
+            "submission_count",
+            "policy_count",
             "effective_policy_id",
             "effective_policy_version",
             "effective_policy_activated_at",
@@ -411,6 +419,10 @@ class PeriodSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = [
             "id",
+            "is_archived",
+            "archived_at",
+            "submission_count",
+            "policy_count",
             "effective_policy_id",
             "effective_policy_version",
             "effective_policy_activated_at",
@@ -424,6 +436,12 @@ class PeriodSerializer(serializers.ModelSerializer):
         if obj.pk not in cache:
             cache[obj.pk] = get_effective_policy(obj)
         return cache[obj.pk]
+
+    def get_submission_count(self, obj):
+        return obj.submissions.count()
+
+    def get_policy_count(self, obj):
+        return obj.policies.count()
 
     def get_effective_policy_id(self, obj):
         policy = self._effective_policy(obj)
@@ -449,6 +467,10 @@ class PeriodSerializer(serializers.ModelSerializer):
         )
 
     def validate(self, attrs):
+        if self.instance is not None and self.instance.is_archived and attrs.get("is_active"):
+            raise serializers.ValidationError(
+                {"is_active": "Archived appraisal periods cannot be active."}
+            )
         start_date = attrs.get("start_date", getattr(self.instance, "start_date", None))
         end_date = attrs.get("end_date", getattr(self.instance, "end_date", None))
         if start_date and end_date and end_date <= start_date:

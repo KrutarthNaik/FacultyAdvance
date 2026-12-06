@@ -48,6 +48,7 @@ from .services import (
     build_rules_from_criteria,
     calculate_appraisal,
     create_policy_revision,
+    delete_or_archive_appraisal_period,
     delete_or_archive_policy,
     get_active_appraisal_period,
     get_approved_policy,
@@ -1080,7 +1081,7 @@ class EvidenceDetailView(APIView):
 class PeriodViewSet(ModelViewSet):
     serializer_class = PeriodSerializer
     queryset = AppraisalPeriod.objects.all().order_by("-start_date", "-id")
-    http_method_names = ["get", "post", "patch", "put", "head", "options"]
+    http_method_names = ["get", "post", "patch", "put", "delete", "head", "options"]
 
     def get_permissions(self):
         if self.action in ["list", "retrieve"]:
@@ -1136,6 +1137,32 @@ class PeriodViewSet(ModelViewSet):
                 "already_active": already_active,
             }
         )
+
+    def destroy(self, request, *args, **kwargs):
+        period = self.get_object()
+        payload = request.data if isinstance(request.data, dict) else {}
+        replacement_id = (
+            payload.get("replacement_period")
+            if payload.get("replacement_period") is not None
+            else request.query_params.get("replacement_period")
+        )
+        raw_confirm = (
+            payload.get("confirm_no_active_period")
+            if "confirm_no_active_period" in payload
+            else request.query_params.get("confirm_no_active_period")
+        )
+        confirm_no_active = str(raw_confirm).lower() in {"1", "true", "yes"}
+        try:
+            result = delete_or_archive_appraisal_period(
+                period_id=period.pk,
+                actor=request.user,
+                replacement_period_id=replacement_id,
+                confirm_no_active_period=confirm_no_active,
+            )
+        except DjangoValidationError as error:
+            msg = error.messages[0] if hasattr(error, "messages") and error.messages else str(error)
+            return Response({"detail": msg}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(result, status=status.HTTP_200_OK)
 
 
 PeriodListView = PeriodViewSet

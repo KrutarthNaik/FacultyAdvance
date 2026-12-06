@@ -169,6 +169,8 @@ class AppraisalPeriod(models.Model):
     start_date = models.DateField()
     end_date = models.DateField()
     is_active = models.BooleanField(default=False)
+    is_archived = models.BooleanField(default=False)
+    archived_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -187,6 +189,10 @@ class AppraisalPeriod(models.Model):
 
     def clean(self):
         super().clean()
+        if self.is_archived and self.is_active:
+            raise ValidationError(
+                {"is_active": "Archived appraisal periods cannot be active."}
+            )
         if self.start_date and self.end_date:
             if self.end_date <= self.start_date:
                 raise ValidationError(

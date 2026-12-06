@@ -1446,8 +1446,10 @@ describe('sign-in experience', () => {
     expect(await screen.findByText('v2')).toBeVisible()
     expect(screen.getByText('No approved policy')).toBeVisible()
 
-    // Activate AY 2026-27 -> displays missing-policy warning with link to /criteria?period=2
+    // Activate AY 2026-27 -> confirm activation modal -> displays missing-policy warning with link to /criteria?period=2
     await user.click(screen.getByRole('button', { name: 'Activate period AY 2026-27' }))
+    expect(await screen.findByText(/Activate AY 2026-27\?/i)).toBeVisible()
+    await user.click(screen.getByRole('button', { name: 'Confirm activation' }))
     expect(await screen.findByText(/No approved appraisal policy is configured for AY 2026-27/i)).toBeVisible()
     const createPolicyLink = screen.getByRole('link', { name: /Create policy on Criteria page/i })
     expect(createPolicyLink).toHaveAttribute('href', '/criteria?period=2')
@@ -1470,5 +1472,113 @@ describe('sign-in experience', () => {
       resolveDraftPost()
     })
     expect(await screen.findByText('Draft created. Add policy rules and save before approval.')).toBeVisible()
+  })
+
+  it('supports viewing, active/inactive editing with date warning, and safe delete/archive confirmation on Appraisal Periods tab', async () => {
+    localStorage.setItem('access_token', 'admin-token')
+    window.history.replaceState({}, '', '/administration')
+
+    let periodList = [
+      {
+        id: 1,
+        name: 'AY 2025-26',
+        start_date: '2025-04-01',
+        end_date: '2026-03-31',
+        is_active: true,
+        is_archived: false,
+        submission_count: 2,
+        policy_count: 1,
+        effective_policy_id: 10,
+        effective_policy_version: 2,
+        has_effective_policy: true,
+      },
+      {
+        id: 2,
+        name: 'AY 2026-27',
+        start_date: '2026-04-01',
+        end_date: '2027-03-31',
+        is_active: false,
+        is_archived: false,
+        submission_count: 0,
+        policy_count: 0,
+        effective_policy_id: null,
+        effective_policy_version: null,
+        has_effective_policy: false,
+      },
+    ]
+
+    api.get.mockImplementation((url) => {
+      if (url === 'auth/me/') return Promise.resolve({ data: { id: 1, username: 'admin', role: 'ADMIN' } })
+      if (url === 'notifications/') return Promise.resolve({ data: { count: 0, unread_count: 0, results: [] } })
+      if (url === 'users/') return Promise.resolve({ data: { count: 0, results: [] } })
+      if (url === 'periods/') return Promise.resolve({ data: { results: periodList } })
+      return Promise.reject(new Error(`Unexpected GET ${url}`))
+    })
+    api.patch.mockImplementation((url, payload) => {
+      if (url === 'periods/1/') {
+        periodList = periodList.map((item) => (item.id === 1 ? { ...item, ...payload } : item))
+        return Promise.resolve({ data: periodList[0] })
+      }
+      return Promise.reject(new Error(`Unexpected PATCH ${url}`))
+    })
+    api.delete.mockImplementation((url, config) => {
+      if (url === 'periods/2/') {
+        periodList = periodList.filter((item) => item.id !== 2)
+        return Promise.resolve({ data: { action: 'deleted', detail: 'Appraisal period "AY 2026-27" was permanently deleted.' } })
+      }
+      if (url === 'periods/1/') {
+        expect(config?.data).toEqual({ replacement_period: null, confirm_no_active_period: true })
+        periodList = periodList.map((item) => (item.id === 1 ? { ...item, is_active: false, is_archived: true } : item))
+        return Promise.resolve({ data: { action: 'archived', detail: 'Appraisal period "AY 2025-26 Revised" was archived because existing submissions or policies reference it.' } })
+      }
+      return Promise.reject(new Error(`Unexpected DELETE ${url}`))
+    })
+
+    const user = userEvent.setup()
+    render(<BrowserRouter><App /></BrowserRouter>)
+
+    await user.click(await screen.findByRole('tab', { name: 'Appraisal periods' }))
+    expect(await screen.findByText('AY 2025-26')).toBeVisible()
+    expect(screen.getAllByRole('link', { name: 'Manage policies' })[0]).toHaveAttribute('href', '/criteria?period=1')
+
+    // View details modal
+    await user.click(screen.getByRole('button', { name: 'View period AY 2025-26' }))
+    expect(await screen.findByText('APPRAISAL PERIOD DETAILS')).toBeVisible()
+    expect(screen.getByText('2 submission(s) · 1 policy version(s)')).toBeVisible()
+    await user.click(screen.getByRole('button', { name: 'Close' }))
+
+    // Edit active period with date change -> displays submission impact warning and saves
+    await user.click(screen.getByRole('button', { name: 'Edit period AY 2025-26' }))
+    const nameInput = screen.getByLabelText('Period name')
+    await user.clear(nameInput)
+    await user.type(nameInput, 'AY 2025-26 Revised')
+    fireEvent.change(screen.getByLabelText('End date'), { target: { value: '2026-03-20' } })
+    expect(await screen.findByText(/This period has 2 existing appraisal submission\(s\)\. Changing period dates/i)).toBeVisible()
+    await user.click(screen.getByRole('button', { name: 'Save period' }))
+    await waitFor(() => expect(api.patch).toHaveBeenCalledWith('periods/1/', {
+      name: 'AY 2025-26 Revised',
+      start_date: '2025-04-01',
+      end_date: '2026-03-20',
+    }))
+    expect(await screen.findByText('AY 2025-26 Revised')).toBeVisible()
+
+    // Delete unused inactive period -> confirms permanent deletion
+    await user.click(screen.getByRole('button', { name: 'Delete period AY 2026-27' }))
+    expect(await screen.findByText('Delete AY 2026-27?')).toBeVisible()
+    await user.click(screen.getByRole('button', { name: 'Confirm delete' }))
+    await waitFor(() => expect(api.delete).toHaveBeenCalledWith('periods/2/', {
+      data: { replacement_period: null, confirm_no_active_period: false },
+    }))
+    expect(await screen.findByText(/AY 2026-27" was permanently deleted/i)).toBeVisible()
+
+    // Archive active referenced period -> requires confirming no active period -> archives cleanly
+    await user.click(screen.getByRole('button', { name: 'Delete period AY 2025-26 Revised' }))
+    expect(await screen.findByText('Archive AY 2025-26 Revised?')).toBeVisible()
+    const confirmArchiveBtn = screen.getByRole('button', { name: 'Confirm archive' })
+    expect(confirmArchiveBtn).toBeDisabled()
+    await user.click(screen.getByLabelText(/Confirm leaving no active appraisal period/i))
+    expect(confirmArchiveBtn).toBeEnabled()
+    await user.click(confirmArchiveBtn)
+    expect(await screen.findByText(/was archived because existing submissions or policies reference it/i)).toBeVisible()
   })
 })

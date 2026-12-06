@@ -3601,11 +3601,17 @@ class SingleActiveAppraisalPeriodTests(APITestCase):
         self.assertTrue(period_2.is_active)
         self.assertEqual(AppraisalPeriod.objects.filter(is_active=True).count(), 1)
 
-        # Historical period, policy, and submission remain intact; period deletion is disallowed
+        # Historical period, policy, and submission remain intact; deleting referenced period archives it cleanly
         self.assertTrue(AppraisalPolicy.objects.filter(pk=policy_1.pk).exists())
         self.assertTrue(AppraisalSubmission.objects.filter(period=period_1, faculty=self.faculty).exists())
         del_res = self.client.delete(f"/api/periods/{period_1.pk}/")
-        self.assertEqual(del_res.status_code, 405)
+        self.assertEqual(del_res.status_code, 200)
+        self.assertEqual(del_res.data["action"], "archived")
+        period_1.refresh_from_db()
+        self.assertTrue(period_1.is_archived)
+        self.assertFalse(period_1.is_active)
+        self.assertTrue(AppraisalPolicy.objects.filter(pk=policy_1.pk).exists())
+        self.assertTrue(AppraisalSubmission.objects.filter(period=period_1, faculty=self.faculty).exists())
 
     def test_attempting_multiple_active_periods_is_prevented_at_api_and_database_levels(self):
         from django.db import IntegrityError
@@ -4747,3 +4753,183 @@ class PeriodPolicySynchronizationTests(APITestCase):
         # Submitting under period_3 is rejected cleanly because no approved policy exists
         blocked_sub = self.client.post("/api/submissions/submit/", {"faculty_statement": "No policy"}, format="json")
         self.assertEqual(blocked_sub.status_code, 400)
+
+
+class AppraisalPeriodManagementTests(APITestCase):
+    def setUp(self):
+        self.admin = User.objects.create_user(
+            username="pm_admin",
+            password="Password-123!",
+            role=User.Role.ADMIN,
+            employee_code="PMA01",
+            email_verified=True,
+        )
+        self.hod = User.objects.create_user(
+            username="pm_hod",
+            password="Password-123!",
+            role=User.Role.HOD,
+            department="Physics",
+            employee_code="PMH01",
+            email_verified=True,
+        )
+        self.faculty = User.objects.create_user(
+            username="pm_faculty",
+            password="Password-123!",
+            role=User.Role.FACULTY,
+            department="Physics",
+            employee_code="PMF01",
+            email_verified=True,
+        )
+        self.rules = {
+            cat: {"points_per_item": 6, "max_points": 30, "is_enabled": True}
+            for cat, _ in Activity.Category.choices
+        }
+
+    def test_admin_period_crud_validation_activation_safe_delete_archive_and_permissions(self):
+        # 1. Create active and inactive periods as admin
+        self.client.force_authenticate(self.admin)
+        p1_res = self.client.post(
+            "/api/periods/",
+            {"name": "AY 2025-26", "start_date": "2025-04-01", "end_date": "2026-03-31", "is_active": True},
+            format="json",
+        )
+        self.assertEqual(p1_res.status_code, 201)
+        p1_id = p1_res.data["id"]
+
+        p2_res = self.client.post(
+            "/api/periods/",
+            {"name": "AY 2026-27", "start_date": "2026-04-01", "end_date": "2027-03-31", "is_active": False},
+            format="json",
+        )
+        self.assertEqual(p2_res.status_code, 201)
+        p2_id = p2_res.data["id"]
+
+        # 2. Unauthorized users (FACULTY, HOD) rejected on create, edit, activate, and delete
+        for user in (self.faculty, self.hod):
+            self.client.force_authenticate(user)
+            self.assertEqual(
+                self.client.post(
+                    "/api/periods/",
+                    {"name": "Blocked", "start_date": "2028-01-01", "end_date": "2028-12-31"},
+                    format="json",
+                ).status_code,
+                403,
+            )
+            self.assertEqual(
+                self.client.patch(f"/api/periods/{p2_id}/", {"name": "Hacked"}, format="json").status_code,
+                403,
+            )
+            self.assertEqual(self.client.post(f"/api/periods/{p2_id}/activate/").status_code, 403)
+            self.assertEqual(self.client.delete(f"/api/periods/{p2_id}/").status_code, 403)
+
+        # 3. Date validation: reversed dates and overlapping ranges rejected on edit
+        self.client.force_authenticate(self.admin)
+        bad_dates = self.client.patch(
+            f"/api/periods/{p2_id}/",
+            {"start_date": "2027-05-01", "end_date": "2027-01-01"},
+            format="json",
+        )
+        self.assertEqual(bad_dates.status_code, 400)
+        overlap_dates = self.client.patch(
+            f"/api/periods/{p2_id}/",
+            {"start_date": "2026-01-01", "end_date": "2027-03-31"},
+            format="json",
+        )
+        self.assertEqual(overlap_dates.status_code, 400)
+
+        # 4. Edit both active and inactive appraisal periods cleanly
+        edit_active = self.client.patch(
+            f"/api/periods/{p1_id}/",
+            {"name": "AY 2025-26 Revised", "end_date": "2026-03-20"},
+            format="json",
+        )
+        self.assertEqual(edit_active.status_code, 200)
+        self.assertEqual(edit_active.data["name"], "AY 2025-26 Revised")
+        self.assertEqual(edit_active.data["end_date"], "2026-03-20")
+
+        edit_inactive = self.client.patch(
+            f"/api/periods/{p2_id}/",
+            {"name": "AY 2026-27 Updated", "end_date": "2027-03-25"},
+            format="json",
+        )
+        self.assertEqual(edit_inactive.status_code, 200)
+        self.assertEqual(edit_inactive.data["name"], "AY 2026-27 Updated")
+
+        # 5. Approve policy for period 2 and activate period 2 -> resolves effective policy automatically
+        draft_p2 = self.client.post(
+            "/api/policies/",
+            {"period": p2_id, "rules": self.rules},
+            format="json",
+        )
+        self.assertEqual(draft_p2.status_code, 201)
+        approved_p2 = self.client.post(f"/api/policies/{draft_p2.data['id']}/approve/")
+        self.assertEqual(approved_p2.status_code, 200)
+
+        act_p2 = self.client.post(f"/api/periods/{p2_id}/activate/")
+        self.assertEqual(act_p2.status_code, 200)
+        self.assertTrue(act_p2.data["is_active"])
+        self.assertEqual(act_p2.data["effective_policy_id"], approved_p2.data["id"])
+        self.assertEqual(act_p2.data["effective_policy_version"], 1)
+        self.assertFalse(AppraisalPeriod.objects.get(pk=p1_id).is_active)
+
+        # 6. Safe deletion of unused period (p1 has 0 submissions and 0 policies)
+        del_p1 = self.client.delete(f"/api/periods/{p1_id}/")
+        self.assertEqual(del_p1.status_code, 200)
+        self.assertEqual(del_p1.data["action"], "deleted")
+        self.assertFalse(AppraisalPeriod.objects.filter(pk=p1_id).exists())
+
+        # 7. Active period p2 (with submission & policy) requires replacement or explicit confirmation
+        Activity.objects.create(
+            faculty=self.faculty,
+            category="PUBLICATION",
+            title="PM Paper",
+            activity_date=date(2026, 8, 10),
+            verification_status=Activity.Verification.VERIFIED,
+        )
+        self.client.force_authenticate(self.faculty)
+        sub_res = self.client.post("/api/submissions/submit/", {"faculty_statement": "Preserve me"}, format="json")
+        self.assertEqual(sub_res.status_code, 201)
+
+        self.client.force_authenticate(self.admin)
+        p3_res = self.client.post(
+            "/api/periods/",
+            {"name": "AY 2027-28", "start_date": "2027-04-01", "end_date": "2028-03-31", "is_active": False},
+            format="json",
+        )
+        self.assertEqual(p3_res.status_code, 201)
+        p3_id = p3_res.data["id"]
+
+        blocked_active_del = self.client.delete(f"/api/periods/{p2_id}/", format="json")
+        self.assertEqual(blocked_active_del.status_code, 400)
+
+        # Archiving active referenced period p2 with replacement p3 preserves submission/policy and activates p3
+        archive_p2 = self.client.delete(
+            f"/api/periods/{p2_id}/",
+            {"replacement_period": p3_id},
+            format="json",
+        )
+        self.assertEqual(archive_p2.status_code, 200)
+        self.assertEqual(archive_p2.data["action"], "archived")
+        p2_obj = AppraisalPeriod.objects.get(pk=p2_id)
+        p3_obj = AppraisalPeriod.objects.get(pk=p3_id)
+        self.assertTrue(p2_obj.is_archived)
+        self.assertIsNotNone(p2_obj.archived_at)
+        self.assertFalse(p2_obj.is_active)
+        self.assertTrue(p3_obj.is_active)
+        self.assertTrue(AppraisalPolicy.objects.filter(pk=approved_p2.data["id"]).exists())
+        self.assertEqual(str(AppraisalSubmission.objects.get(pk=sub_res.data["id"]).total_score), "6.00")
+
+        # Archived period cannot be activated or deleted a second time
+        self.assertEqual(self.client.post(f"/api/periods/{p2_id}/activate/").status_code, 400)
+        self.assertEqual(self.client.delete(f"/api/periods/{p2_id}/", format="json").status_code, 400)
+
+        # Deleting active unused p3 without replacement requires explicit confirm_no_active_period=True
+        self.assertEqual(self.client.delete(f"/api/periods/{p3_id}/", format="json").status_code, 400)
+        confirm_del_p3 = self.client.delete(
+            f"/api/periods/{p3_id}/",
+            {"confirm_no_active_period": True},
+            format="json",
+        )
+        self.assertEqual(confirm_del_p3.status_code, 200)
+        self.assertEqual(confirm_del_p3.data["action"], "deleted")
+        self.assertEqual(AppraisalPeriod.objects.filter(is_active=True).count(), 0)

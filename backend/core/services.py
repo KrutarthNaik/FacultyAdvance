@@ -232,6 +232,8 @@ def activate_appraisal_period(*, period_id, actor):
     period = next((p for p in locked_periods if p.pk == period_id), None)
     if period is None:
         raise AppraisalPeriod.DoesNotExist(f"AppraisalPeriod {period_id} does not exist.")
+    if period.is_archived:
+        raise ValidationError("Archived appraisal periods cannot be activated.")
 
     other_active_ids = [p.pk for p in locked_periods if p.is_active and p.pk != period.pk]
     now = timezone.now()
@@ -263,6 +265,126 @@ def activate_appraisal_period(*, period_id, actor):
         },
     )
     return period, effective, False
+
+
+@transaction.atomic
+def delete_or_archive_appraisal_period(
+    *,
+    period_id,
+    actor,
+    replacement_period_id=None,
+    confirm_no_active_period=False,
+):
+    """
+    Permanently delete unused appraisal periods, or safely archive periods referenced by
+    existing submissions or policies so historical records remain intact. If deleting or
+    archiving the active period, requires either a replacement non-archived period or
+    explicit confirmation that no period will remain active.
+    """
+    locked_periods = list(AppraisalPeriod.objects.select_for_update().order_by("pk"))
+    period = next((p for p in locked_periods if p.pk == period_id), None)
+    if period is None:
+        raise AppraisalPeriod.DoesNotExist(f"AppraisalPeriod {period_id} does not exist.")
+
+    was_active = bool(period.is_active)
+    submission_count = AppraisalSubmission.objects.filter(period=period).count()
+    policy_count = AppraisalPolicy.objects.filter(period=period).count()
+    is_referenced = submission_count > 0 or policy_count > 0
+
+    if period.is_archived and is_referenced:
+        raise ValidationError(
+            "This appraisal period is already archived because existing submissions or policies reference it."
+        )
+
+    replacement = None
+    if replacement_period_id not in (None, ""):
+        try:
+            rep_pk = int(replacement_period_id)
+        except (TypeError, ValueError) as exc:
+            raise ValidationError("Invalid replacement appraisal period identifier.") from exc
+        replacement = next(
+            (p for p in locked_periods if p.pk == rep_pk and p.pk != period.pk and not p.is_archived),
+            None,
+        )
+        if replacement is None:
+            raise ValidationError(
+                "Replacement period must be another non-archived appraisal period."
+            )
+
+    if was_active and replacement is None and not confirm_no_active_period:
+        raise ValidationError(
+            "Deleting or archiving the active appraisal period requires selecting a replacement period or confirming that no period will remain active."
+        )
+
+    now = timezone.now()
+    period_pk = period.pk
+    period_name = period.name
+
+    if is_referenced:
+        AppraisalPeriod.objects.filter(pk=period_pk).update(
+            is_archived=True,
+            archived_at=period.archived_at or now,
+            is_active=False,
+        )
+        action = "archived"
+        detail = (
+            f'Appraisal period "{period_name}" was archived because existing submissions or policies reference it.'
+        )
+        event_type = "appraisal_period_archived"
+    else:
+        if was_active:
+            AppraisalPeriod.objects.filter(pk=period_pk).update(is_active=False)
+        record_audit_event(
+            actor=actor,
+            event_type="appraisal_period_deleted",
+            instance=period,
+            details={
+                "period_id": period_pk,
+                "name": period_name,
+                "was_active": was_active,
+                "replacement_period_id": replacement.pk if replacement is not None else None,
+            },
+        )
+        AppraisalPeriod.objects.filter(pk=period_pk).delete()
+        action = "deleted"
+        detail = f'Appraisal period "{period_name}" was permanently deleted.'
+        event_type = None
+
+    if replacement is not None:
+        other_active_ids = [
+            p.pk for p in locked_periods if p.is_active and p.pk not in (period_pk, replacement.pk)
+        ]
+        if other_active_ids:
+            AppraisalPeriod.objects.filter(pk__in=other_active_ids).update(is_active=False)
+        AppraisalPeriod.objects.filter(pk=replacement.pk).update(is_active=True)
+        replacement.refresh_from_db()
+        effective = synchronize_period_effective_policy(replacement, now=now)
+        if effective is not None:
+            recalculate_editable_submissions_for_period(replacement)
+
+    if event_type is not None:
+        record_audit_event(
+            actor=actor,
+            event_type=event_type,
+            instance=period,
+            details={
+                "period_id": period_pk,
+                "name": period_name,
+                "was_active": was_active,
+                "submission_count": submission_count,
+                "policy_count": policy_count,
+                "replacement_period_id": replacement.pk if replacement is not None else None,
+            },
+        )
+
+    return {
+        "action": action,
+        "detail": detail,
+        "period_id": period_pk,
+        "replacement_period_id": replacement.pk if replacement is not None else None,
+        "submission_count": submission_count,
+        "policy_count": policy_count,
+    }
 
 
 def get_policy_lifecycle(policy, active_period=None):
