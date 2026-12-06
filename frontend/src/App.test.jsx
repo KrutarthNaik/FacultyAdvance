@@ -1354,4 +1354,121 @@ describe('sign-in experience', () => {
     await user.click(await screen.findByRole('button', { name: /Add activity/i }))
     expect(await screen.findByRole('option', { name: 'Extra Contribution' })).toBeInTheDocument()
   })
+
+  it('synchronizes period selector, missing-policy warnings, and double-click draft protection across Criteria and Periods', async () => {
+    localStorage.setItem('access_token', 'admin-token')
+    window.history.replaceState({}, '', '/administration')
+
+    let periodList = [
+      {
+        id: 1,
+        name: 'AY 2025-26',
+        start_date: '2025-04-01',
+        end_date: '2026-03-31',
+        is_active: true,
+        effective_policy_id: 10,
+        effective_policy_version: 2,
+        has_effective_policy: true,
+        policy_warning: null,
+      },
+      {
+        id: 2,
+        name: 'AY 2026-27',
+        start_date: '2026-04-01',
+        end_date: '2027-03-31',
+        is_active: false,
+        effective_policy_id: null,
+        effective_policy_version: null,
+        has_effective_policy: false,
+        policy_warning: 'No approved appraisal policy is configured for AY 2026-27. Create and approve one on the Criteria page.',
+      },
+    ]
+    let policyList = [
+      {
+        id: 10,
+        period: 1,
+        period_name: 'AY 2025-26',
+        period_is_active: true,
+        version: 2,
+        status: 'APPROVED',
+        is_active: true,
+        lifecycle_status: 'ACTIVE',
+        rules: {},
+      },
+    ]
+
+    api.get.mockImplementation((url) => {
+      if (url === 'auth/me/') return Promise.resolve({ data: { id: 1, username: 'admin', role: 'ADMIN' } })
+      if (url === 'notifications/') return Promise.resolve({ data: { count: 0, unread_count: 0, results: [] } })
+      if (url === 'users/') return Promise.resolve({ data: { count: 0, results: [] } })
+      if (url === 'periods/') return Promise.resolve({ data: { results: periodList } })
+      if (url === 'policies/') return Promise.resolve({ data: { results: policyList } })
+      if (url === 'criteria/') return Promise.resolve({ data: { results: [] } })
+      return Promise.reject(new Error(`Unexpected GET ${url}`))
+    })
+
+    let resolveDraftPost
+    api.post.mockImplementation((url, payload) => {
+      if (url === 'periods/2/activate/') {
+        periodList = [
+          { ...periodList[0], is_active: false },
+          { ...periodList[1], is_active: true },
+        ]
+        return Promise.resolve({ data: { ...periodList[1], already_active: false } })
+      }
+      if (url === 'policies/') {
+        return new Promise((resolve) => {
+          resolveDraftPost = () => {
+            const created = {
+              id: 25,
+              period: payload.period,
+              period_name: 'AY 2026-27',
+              period_is_active: true,
+              version: 1,
+              status: 'DRAFT',
+              is_active: false,
+              lifecycle_status: 'DRAFT',
+              rules: {},
+            }
+            policyList = [...policyList, created]
+            resolve({ data: created })
+          }
+        })
+      }
+      return Promise.reject(new Error(`Unexpected POST ${url}`))
+    })
+
+    const user = userEvent.setup()
+    render(<BrowserRouter><App /></BrowserRouter>)
+
+    // Administration -> Periods tab: shows v2 for AY 2025-26 and No approved policy for AY 2026-27
+    await user.click(await screen.findByRole('tab', { name: 'Appraisal periods' }))
+    expect(await screen.findByText('v2')).toBeVisible()
+    expect(screen.getByText('No approved policy')).toBeVisible()
+
+    // Activate AY 2026-27 -> displays missing-policy warning with link to /criteria?period=2
+    await user.click(screen.getByRole('button', { name: 'Activate period AY 2026-27' }))
+    expect(await screen.findByText(/No approved appraisal policy is configured for AY 2026-27/i)).toBeVisible()
+    const createPolicyLink = screen.getByRole('link', { name: /Create policy on Criteria page/i })
+    expect(createPolicyLink).toHaveAttribute('href', '/criteria?period=2')
+
+    // Navigate to Criteria page via the link -> selects AY 2026-27 and warns active period has no effective policy
+    await user.click(createPolicyLink)
+    const periodSelect = await screen.findByLabelText('Target appraisal period')
+    expect(periodSelect).toHaveValue('2')
+    expect(await screen.findByText(/has no approved effective policy yet/i)).toBeVisible()
+
+    // Double-click New policy draft -> sends only one POST request while in flight
+    const newDraftBtn = screen.getByRole('button', { name: 'New policy draft' })
+    fireEvent.click(newDraftBtn)
+    fireEvent.click(newDraftBtn)
+    const policyPosts = api.post.mock.calls.filter(([u]) => u === 'policies/')
+    expect(policyPosts).toHaveLength(1)
+    expect(policyPosts[0][1]).toEqual({ period: 2, version: 1, rules: {} })
+
+    await act(async () => {
+      resolveDraftPost()
+    })
+    expect(await screen.findByText('Draft created. Add policy rules and save before approval.')).toBeVisible()
+  })
 })

@@ -137,7 +137,11 @@ def get_active_appraisal_period():
     return active_periods[0]
 
 
-def get_approved_policy(period):
+def get_effective_policy(period):
+    """
+    Single shared resolver for a period's effective approved policy.
+    Strictly scoped to the given AppraisalPeriod; never reuses policies from other periods.
+    """
     if period is None:
         return None
     active = (
@@ -146,7 +150,7 @@ def get_approved_policy(period):
             status=AppraisalPolicy.Status.APPROVED,
             is_active=True,
         )
-        .order_by("-version")
+        .order_by("-version", "-id")
         .first()
     )
     if active is not None:
@@ -157,9 +161,108 @@ def get_approved_policy(period):
             status=AppraisalPolicy.Status.APPROVED,
             superseded_at__isnull=True,
         )
-        .order_by("-version")
+        .order_by("-version", "-id")
         .first()
     )
+
+
+get_approved_policy = get_effective_policy
+
+
+def synchronize_period_effective_policy(period, *, now=None):
+    """
+    Reconcile a period's approved policies inside a transaction so at most one
+    approved policy is active and all others for that period are superseded.
+    Does not create drafts or borrow policies from other periods.
+    """
+    if period is None:
+        return None
+    now = now or timezone.now()
+    approved = list(
+        AppraisalPolicy.objects.select_for_update()
+        .filter(period=period, status=AppraisalPolicy.Status.APPROVED)
+        .order_by("-is_active", "-version", "-id")
+    )
+    if not approved:
+        return None
+
+    effective = next((p for p in approved if p.is_active), None)
+    if effective is None:
+        effective = next((p for p in approved if p.superseded_at is None), None)
+    if effective is None:
+        return None
+
+    other_ids = [
+        p.pk
+        for p in approved
+        if p.pk != effective.pk and (p.is_active or p.superseded_at is None)
+    ]
+    if other_ids:
+        AppraisalPolicy.objects.filter(pk__in=other_ids).update(
+            is_active=False,
+            superseded_at=now,
+            superseded_by=effective,
+        )
+
+    updates = {}
+    if not effective.is_active:
+        updates["is_active"] = True
+    if effective.superseded_at is not None:
+        updates["superseded_at"] = None
+    if effective.superseded_by_id is not None:
+        updates["superseded_by"] = None
+    if period.is_active and effective.activated_at is None:
+        updates["activated_at"] = now
+    if updates:
+        AppraisalPolicy.objects.filter(pk=effective.pk).update(**updates)
+        effective.refresh_from_db()
+
+    return effective
+
+
+@transaction.atomic
+def activate_appraisal_period(*, period_id, actor):
+    """
+    Atomically activates an AppraisalPeriod, deactivates any previously active period,
+    resolves/synchronizes the period's effective approved policy without creating drafts
+    or borrowing from other periods, and recalculates editable submissions for that period.
+    Returns (period, effective_policy, already_active).
+    """
+    locked_periods = list(AppraisalPeriod.objects.select_for_update().order_by("pk"))
+    period = next((p for p in locked_periods if p.pk == period_id), None)
+    if period is None:
+        raise AppraisalPeriod.DoesNotExist(f"AppraisalPeriod {period_id} does not exist.")
+
+    other_active_ids = [p.pk for p in locked_periods if p.is_active and p.pk != period.pk]
+    now = timezone.now()
+
+    if period.is_active and not other_active_ids:
+        effective = synchronize_period_effective_policy(period, now=now)
+        return period, effective, True
+
+    if other_active_ids:
+        AppraisalPeriod.objects.filter(pk__in=other_active_ids).update(is_active=False)
+
+    AppraisalPeriod.objects.filter(pk=period.pk).update(is_active=True)
+    period.refresh_from_db()
+
+    effective = synchronize_period_effective_policy(period, now=now)
+    if effective is not None:
+        recalculate_editable_submissions_for_period(period)
+
+    record_audit_event(
+        actor=actor,
+        event_type="appraisal_period_activated",
+        instance=period,
+        details={
+            "is_active": True,
+            "previous_active_period_ids": other_active_ids,
+            "effective_policy_id": effective.pk if effective else None,
+            "effective_policy_version": effective.version if effective else None,
+            "has_effective_policy": effective is not None,
+        },
+    )
+    return period, effective, False
 
 
 def get_policy_lifecycle(policy, active_period=None):
@@ -224,24 +327,14 @@ def approve_and_activate_policy(*, policy_id, actor, rules=None):
         raise ValidationError("Only draft policies can be approved.")
 
     active_period = get_active_appraisal_period()
-    if active_period is None and not period.is_active:
-        raise ValidationError(
-            "No active appraisal period is configured. Activate an appraisal period before approving a policy."
-        )
-
     is_current_active_period = bool(
-        (active_period is not None and period.pk == active_period.pk) or period.is_active
+        period.is_active or (active_period is not None and period.pk == active_period.pk)
     )
     is_future_period = bool(
         active_period is not None
         and period.pk != active_period.pk
         and period.start_date > active_period.start_date
     )
-
-    if not is_current_active_period and not is_future_period and active_period is not None:
-        raise ValidationError(
-            f'Policy belongs to past period "{period.name}" and cannot replace the current active period "{active_period.name}".'
-        )
 
     if rules is not None:
         validate_policy_rules(rules, require_all_predefined=False)
@@ -610,7 +703,10 @@ def calculate_appraisal(faculty, period=None, policy=None):
         "total_score": _fmt_score_decimal(total),
         "breakdown": rows,
         "policy": {
+            "id": policy.pk if policy else None,
+            "period_id": period.pk if period else (policy.period_id if policy else None),
             "configured": configured,
+            "has_approved_policy": policy is not None,
             "name": (
                 policy.period.name
                 if policy

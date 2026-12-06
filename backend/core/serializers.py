@@ -4,6 +4,7 @@ from django.urls import reverse
 from urllib.parse import urlparse, parse_qs
 from rest_framework import serializers
 from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import transaction
 from django.db.models import Max
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 from .models import (
@@ -21,7 +22,7 @@ from .models import (
     validate_category_code,
     validate_policy_rules,
 )
-from .services import get_active_appraisal_period, get_policy_lifecycle
+from .services import get_active_appraisal_period, get_effective_policy, get_policy_lifecycle
 
 User = get_user_model()
 
@@ -387,11 +388,65 @@ class ActivitySerializer(serializers.ModelSerializer):
 
 class PeriodSerializer(serializers.ModelSerializer):
     is_active = serializers.BooleanField(required=False, default=False)
+    effective_policy_id = serializers.SerializerMethodField()
+    effective_policy_version = serializers.SerializerMethodField()
+    effective_policy_activated_at = serializers.SerializerMethodField()
+    has_effective_policy = serializers.SerializerMethodField()
+    policy_warning = serializers.SerializerMethodField()
 
     class Meta:
         model = AppraisalPeriod
-        fields = ["id", "name", "start_date", "end_date", "is_active", "created_at"]
-        read_only_fields = ["id", "created_at"]
+        fields = [
+            "id",
+            "name",
+            "start_date",
+            "end_date",
+            "is_active",
+            "effective_policy_id",
+            "effective_policy_version",
+            "effective_policy_activated_at",
+            "has_effective_policy",
+            "policy_warning",
+            "created_at",
+        ]
+        read_only_fields = [
+            "id",
+            "effective_policy_id",
+            "effective_policy_version",
+            "effective_policy_activated_at",
+            "has_effective_policy",
+            "policy_warning",
+            "created_at",
+        ]
+
+    def _effective_policy(self, obj):
+        cache = self.context.setdefault("_effective_policies", {})
+        if obj.pk not in cache:
+            cache[obj.pk] = get_effective_policy(obj)
+        return cache[obj.pk]
+
+    def get_effective_policy_id(self, obj):
+        policy = self._effective_policy(obj)
+        return policy.pk if policy is not None else None
+
+    def get_effective_policy_version(self, obj):
+        policy = self._effective_policy(obj)
+        return policy.version if policy is not None else None
+
+    def get_effective_policy_activated_at(self, obj):
+        policy = self._effective_policy(obj)
+        return policy.activated_at if policy is not None else None
+
+    def get_has_effective_policy(self, obj):
+        return self._effective_policy(obj) is not None
+
+    def get_policy_warning(self, obj):
+        if self._effective_policy(obj) is not None:
+            return None
+        return (
+            f"No approved appraisal policy is configured for {obj.name}. "
+            "Create and approve one on the Criteria page."
+        )
 
     def validate(self, attrs):
         start_date = attrs.get("start_date", getattr(self.instance, "start_date", None))
@@ -404,7 +459,14 @@ class PeriodSerializer(serializers.ModelSerializer):
 
     def create(self, validated_data):
         try:
-            return super().create(validated_data)
+            with transaction.atomic():
+                period = validated_data.get("period")
+                if period is not None:
+                    locked_period = AppraisalPeriod.objects.select_for_update().get(pk=period.pk)
+                    if not hasattr(self, "initial_data") or self.initial_data.get("version") in (None, ""):
+                        max_version = locked_period.policies.aggregate(max_v=Max("version"))["max_v"] or 0
+                        validated_data["version"] = max_version + 1
+                return super().create(validated_data)
         except DjangoValidationError as error:
             raise serializers.ValidationError(
                 error.message_dict if hasattr(error, "message_dict") else error.messages
@@ -488,7 +550,14 @@ class CriterionSerializer(serializers.ModelSerializer):
 
     def create(self, validated_data):
         try:
-            return super().create(validated_data)
+            with transaction.atomic():
+                period = validated_data.get("period")
+                if period is not None:
+                    locked_period = AppraisalPeriod.objects.select_for_update().get(pk=period.pk)
+                    if not hasattr(self, "initial_data") or self.initial_data.get("version") in (None, ""):
+                        max_version = locked_period.policies.aggregate(max_v=Max("version"))["max_v"] or 0
+                        validated_data["version"] = max_version + 1
+                return super().create(validated_data)
         except DjangoValidationError as error:
             raise serializers.ValidationError(
                 error.message_dict if hasattr(error, "message_dict") else error.messages
@@ -624,7 +693,14 @@ class AppraisalPolicySerializer(serializers.ModelSerializer):
 
     def create(self, validated_data):
         try:
-            return super().create(validated_data)
+            with transaction.atomic():
+                period = validated_data.get("period")
+                if period is not None:
+                    locked_period = AppraisalPeriod.objects.select_for_update().get(pk=period.pk)
+                    if not hasattr(self, "initial_data") or self.initial_data.get("version") in (None, ""):
+                        max_version = locked_period.policies.aggregate(max_v=Max("version"))["max_v"] or 0
+                        validated_data["version"] = max_version + 1
+                return super().create(validated_data)
         except DjangoValidationError as error:
             raise serializers.ValidationError(
                 error.message_dict if hasattr(error, "message_dict") else error.messages

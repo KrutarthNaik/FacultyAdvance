@@ -42,6 +42,7 @@ from .models import Activity, EvidenceDocument, AppraisalPeriod, AppraisalSubmis
 from .serializers import RegisterSerializer, UserSerializer, ActivitySerializer, EvidenceSerializer, PeriodSerializer, SubmissionSerializer, ReviewSerializer, NotificationSerializer, CriterionSerializer, AppraisalPolicySerializer, StrongTokenObtainPairSerializer
 from .permissions import IsReviewerOrAdmin, IsAdminRole, IsActivityOwnerOrAdmin
 from .services import (
+    activate_appraisal_period,
     approve_and_activate_policy,
     build_institutional_analytics,
     build_rules_from_criteria,
@@ -51,11 +52,13 @@ from .services import (
     get_active_appraisal_period,
     get_approved_policy,
     get_available_categories,
+    get_effective_policy,
     recalculate_editable_submissions_for_period,
     recalculate_submission_score,
     record_audit_event,
     scan_uploaded_file,
     submit_or_resubmit_appraisal,
+    synchronize_period_effective_policy,
 )
 from django.conf import settings
 from .account_services import (
@@ -1085,38 +1088,54 @@ class PeriodViewSet(ModelViewSet):
         return [IsAdminRole()]
 
     def perform_create(self, serializer):
-        period = serializer.save()
+        with transaction.atomic():
+            period = serializer.save()
+            effective = synchronize_period_effective_policy(period) if period.is_active else None
+            if period.is_active and effective is not None:
+                recalculate_editable_submissions_for_period(period)
         record_audit_event(
             actor=self.request.user,
             event_type="appraisal_period_created",
             instance=period,
-            details={"is_active": period.is_active},
+            details={
+                "is_active": period.is_active,
+                "effective_policy_id": effective.pk if effective else None,
+            },
         )
 
     def perform_update(self, serializer):
-        period = serializer.save()
+        with transaction.atomic():
+            period = serializer.save()
+            effective = synchronize_period_effective_policy(period) if period.is_active else None
+            if period.is_active and effective is not None:
+                recalculate_editable_submissions_for_period(period)
         record_audit_event(
             actor=self.request.user,
             event_type="appraisal_period_updated",
             instance=period,
-            details={"is_active": period.is_active},
+            details={
+                "is_active": period.is_active,
+                "effective_policy_id": effective.pk if effective else None,
+            },
         )
 
     @action(detail=True, methods=["post"], permission_classes=[IsAdminRole])
     def activate(self, request, pk=None):
         period = self.get_object()
         try:
-            period.activate()
+            period, _effective, already_active = activate_appraisal_period(
+                period_id=period.pk,
+                actor=request.user,
+            )
         except DjangoValidationError as error:
             detail = error.message_dict if hasattr(error, "message_dict") else error.messages
             return Response({"detail": detail}, status=status.HTTP_400_BAD_REQUEST)
-        record_audit_event(
-            actor=request.user,
-            event_type="appraisal_period_activated",
-            instance=period,
-            details={"is_active": True},
+        return Response(
+            {
+                **self.get_serializer(period).data,
+                "already_active": already_active,
+            }
         )
-        return Response(self.get_serializer(period).data)
 
 
 PeriodListView = PeriodViewSet
@@ -1763,7 +1782,10 @@ class SubmissionViewSet(viewsets.ReadOnlyModelViewSet):
 
 class ScoreView(APIView):
     def get(self, request):
-        period = get_active_appraisal_period()
+        try:
+            period = get_active_appraisal_period()
+        except DjangoValidationError as error:
+            return Response({"detail": error.messages[0]}, status=status.HTTP_409_CONFLICT)
         return Response(calculate_appraisal(request.user, period))
 
 class AuditIntegrityView(APIView):
@@ -1779,14 +1801,39 @@ class DashboardView(APIView):
         if user.role == "FACULTY" and not user.is_superuser:
             activities = Activity.objects.filter(faculty=user)
             submissions = AppraisalSubmission.objects.filter(faculty=user)
-            period = get_active_appraisal_period()
-            score = calculate_appraisal(user, period)
+            try:
+                period = get_active_appraisal_period()
+            except DjangoValidationError as error:
+                return Response({"detail": error.messages[0]}, status=status.HTTP_409_CONFLICT)
+            effective_policy = get_effective_policy(period)
+            score = calculate_appraisal(user, period, policy=effective_policy)
             latest_sub = (
                 submissions.select_related("faculty", "period")
                 .prefetch_related("reviews__reviewer", "snapshots")
                 .first()
             )
-            data = {"role": user.role, "activity_count": activities.count(), "verified_activities": activities.filter(verification_status="VERIFIED").count(), "publication_count": activities.filter(category="PUBLICATION").count(), "project_count": activities.filter(category="PROJECT").count(), "submission_count": submissions.count(), "latest_submission": SubmissionSerializer(latest_sub).data if latest_sub else None, "score": score}
+            data = {
+                "role": user.role,
+                "activity_count": activities.count(),
+                "verified_activities": activities.filter(verification_status="VERIFIED").count(),
+                "publication_count": activities.filter(category="PUBLICATION").count(),
+                "project_count": activities.filter(category="PROJECT").count(),
+                "submission_count": submissions.count(),
+                "latest_submission": SubmissionSerializer(latest_sub).data if latest_sub else None,
+                "active_period": PeriodSerializer(period).data if period else None,
+                "effective_policy": (
+                    {
+                        "id": effective_policy.pk,
+                        "version": effective_policy.version,
+                        "period_id": effective_policy.period_id,
+                        "period_name": period.name,
+                        "activated_at": effective_policy.activated_at,
+                    }
+                    if effective_policy is not None and period is not None
+                    else None
+                ),
+                "score": score,
+            }
         else:
             ctx, err = _resolve_institutional_scope_and_filters(request)
             if err is not None:

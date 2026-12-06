@@ -1198,14 +1198,19 @@ class PolicyApiTests(APITestCase):
         self.assertEqual(v3_obj.status, AppraisalPolicy.Status.DRAFT)
         self.assertFalse(v3_obj.is_active)
 
-        # 7. Missing active period rejects draft auto-association and non-future approval with 400
+        # 7. Missing active period rejects draft auto-association, while explicit period approval remains valid
         self.period.is_active = False
         AppraisalPeriod.objects.filter(pk=self.period.pk).update(is_active=False)
         no_active_draft = self.client.post("/api/policies/", {"rules": base_rules}, format="json")
         self.assertEqual(no_active_draft.status_code, 400)
         self.assertIn("period", no_active_draft.data)
-        no_active_approve = self.client.post(f"/api/policies/{v3_draft.data['id']}/approve/")
-        self.assertEqual(no_active_approve.status_code, 400)
+        inactive_approve = self.client.post(f"/api/policies/{v3_draft.data['id']}/approve/")
+        self.assertEqual(inactive_approve.status_code, 200)
+        self.assertTrue(inactive_approve.data["is_active"])
+        self.assertIsNone(inactive_approve.data["activated_at"])
+        v2_obj.refresh_from_db()
+        self.assertFalse(v2_obj.is_active)
+        self.assertEqual(v2_obj.superseded_by_id, v3_draft.data["id"])
 
     def test_policy_editing_revision_workflow_safe_deletion_archiving_and_permissions(self):
         base_rules = {
@@ -4517,3 +4522,228 @@ class InstitutionalAnalyticsAndExportTests(APITestCase):
         pdf_res = self.client.get("/api/submissions/consolidated_pdf/")
         self.assertEqual(pdf_res.status_code, 200)
         self.assertTrue(pdf_res.content.startswith(b"%PDF-"))
+
+
+class PeriodPolicySynchronizationTests(APITestCase):
+    def setUp(self):
+        self.admin = User.objects.create_user(
+            username="sync_admin",
+            password="Password-123!",
+            role=User.Role.ADMIN,
+            employee_code="SADM01",
+            email_verified=True,
+        )
+        self.hod = User.objects.create_user(
+            username="sync_hod",
+            password="Password-123!",
+            role=User.Role.HOD,
+            department="Chemistry",
+            employee_code="SHOD01",
+            email_verified=True,
+        )
+        self.faculty = User.objects.create_user(
+            username="sync_faculty",
+            password="Password-123!",
+            role=User.Role.FACULTY,
+            department="Chemistry",
+            employee_code="SFAC01",
+            email_verified=True,
+        )
+        self.period_1 = AppraisalPeriod.objects.create(
+            name="AY 2025-26",
+            start_date=date(2025, 4, 1),
+            end_date=date(2026, 3, 31),
+            is_active=True,
+        )
+        self.period_2 = AppraisalPeriod.objects.create(
+            name="AY 2026-27",
+            start_date=date(2026, 4, 1),
+            end_date=date(2027, 3, 31),
+            is_active=False,
+        )
+        self.period_3 = AppraisalPeriod.objects.create(
+            name="AY 2027-28",
+            start_date=date(2027, 4, 1),
+            end_date=date(2028, 3, 31),
+            is_active=False,
+        )
+        self.base_rules = {
+            cat: {"points_per_item": 2, "max_points": 20, "is_enabled": True}
+            for cat, _ in Activity.Category.choices
+        }
+
+    def test_period_activation_synchronizes_effective_policies_scoring_and_history(self):
+        from core.services import get_effective_policy
+
+        self.client.force_authenticate(self.admin)
+
+        # 1. Policy approval for current active period (period_1 v1 then superseded by v2)
+        p1_v1_draft = self.client.post(
+            "/api/policies/",
+            {
+                "period": self.period_1.pk,
+                "rules": {**self.base_rules, "PUBLICATION": {"points_per_item": 5, "max_points": 20, "is_enabled": True}},
+            },
+            format="json",
+        )
+        self.assertEqual(p1_v1_draft.status_code, 201)
+        p1_v1 = self.client.post(f"/api/policies/{p1_v1_draft.data['id']}/approve/")
+        self.assertEqual(p1_v1.status_code, 200)
+        self.assertTrue(p1_v1.data["is_active"])
+        self.assertIsNotNone(p1_v1.data["activated_at"])
+
+        p1_v2_draft = self.client.post(
+            "/api/policies/",
+            {
+                "period": self.period_1.pk,
+                "rules": {**self.base_rules, "PUBLICATION": {"points_per_item": 10, "max_points": 25, "is_enabled": True}},
+            },
+            format="json",
+        )
+        self.assertEqual(p1_v2_draft.status_code, 201)
+        p1_v2 = self.client.post(f"/api/policies/{p1_v2_draft.data['id']}/approve/")
+        self.assertEqual(p1_v2.status_code, 200)
+        self.assertEqual(get_effective_policy(self.period_1).pk, p1_v2.data["id"])
+        p1_v1_obj = AppraisalPolicy.objects.get(pk=p1_v1.data["id"])
+        self.assertFalse(p1_v1_obj.is_active)
+        self.assertEqual(p1_v1_obj.superseded_by_id, p1_v2.data["id"])
+        self.assertEqual(AppraisalPolicy.objects.filter(period=self.period_1, is_active=True).count(), 1)
+
+        # 2. Policy approval for inactive period_2 (custom category + different points) does NOT displace active period_1
+        p2_rules = {
+            **self.base_rules,
+            "PUBLICATION": {"points_per_item": 20, "max_points": 30, "is_enabled": True},
+            "GRANT_LEAD": {"label": "Grant Leadership", "points_per_item": 12, "max_points": 12, "is_enabled": True},
+        }
+        p2_draft = self.client.post(
+            "/api/policies/",
+            {"period": self.period_2.pk, "rules": p2_rules},
+            format="json",
+        )
+        self.assertEqual(p2_draft.status_code, 201)
+        p2_approved = self.client.post(f"/api/policies/{p2_draft.data['id']}/approve/")
+        self.assertEqual(p2_approved.status_code, 200)
+        self.assertTrue(p2_approved.data["is_active"])
+        self.assertIsNone(p2_approved.data["activated_at"])
+        self.assertEqual(get_effective_policy(self.period_1).pk, p1_v2.data["id"])
+        self.assertEqual(get_effective_policy(self.period_2).pk, p2_approved.data["id"])
+
+        # Add verified activities in period_1 and period_2
+        Activity.objects.create(
+            faculty=self.faculty,
+            category="PUBLICATION",
+            title="AY25 Paper 1",
+            activity_date=date(2025, 9, 10),
+            verification_status=Activity.Verification.VERIFIED,
+        )
+        Activity.objects.create(
+            faculty=self.faculty,
+            category="PUBLICATION",
+            title="AY26 Paper 1",
+            activity_date=date(2026, 8, 1),
+            verification_status=Activity.Verification.VERIFIED,
+        )
+        Activity.objects.create(
+            faculty=self.faculty,
+            category="PUBLICATION",
+            title="AY26 Paper 2",
+            activity_date=date(2026, 9, 1),
+            verification_status=Activity.Verification.VERIFIED,
+        )
+        Activity.objects.create(
+            faculty=self.faculty,
+            category="GRANT_LEAD",
+            title="AY26 Grant Lead",
+            activity_date=date(2026, 10, 1),
+            verification_status=Activity.Verification.VERIFIED,
+        )
+        Activity.objects.create(
+            faculty=self.faculty,
+            category="GRANT_LEAD",
+            title="AY26 Grant Lead 2 (capped)",
+            activity_date=date(2026, 10, 15),
+            verification_status=Activity.Verification.VERIFIED,
+        )
+
+        # Faculty submits appraisal under period_1 (10 pts)
+        self.client.force_authenticate(self.faculty)
+        sub_p1 = self.client.post(
+            "/api/submissions/submit/",
+            {"faculty_statement": "Period 1 locked submission"},
+            format="json",
+        )
+        self.assertEqual(sub_p1.status_code, 201)
+        self.assertEqual(sub_p1.data["score_snapshot"]["total_score"], "10")
+
+        # 3. Switching active period from period_1 to period_2 synchronizes score, dashboard, and categories
+        self.client.force_authenticate(self.admin)
+        act_p2 = self.client.post(f"/api/periods/{self.period_2.pk}/activate/", format="json")
+        self.assertEqual(act_p2.status_code, 200)
+        self.assertTrue(act_p2.data["is_active"])
+        self.assertFalse(act_p2.data["already_active"])
+        self.assertTrue(act_p2.data["has_effective_policy"])
+        self.assertEqual(act_p2.data["effective_policy_id"], p2_approved.data["id"])
+        self.assertIsNotNone(act_p2.data["effective_policy_activated_at"])
+        self.assertIsNone(act_p2.data["policy_warning"])
+
+        self.period_1.refresh_from_db()
+        self.assertFalse(self.period_1.is_active)
+        self.assertEqual(AppraisalPeriod.objects.filter(is_active=True).count(), 1)
+
+        # 4. Duplicate activation does not create duplicate policies or duplicate audit events
+        audit_before = AuditEvent.objects.filter(event_type="appraisal_period_activated", object_id=str(self.period_2.pk)).count()
+        dup_act = self.client.post(f"/api/periods/{self.period_2.pk}/activate/", format="json")
+        self.assertEqual(dup_act.status_code, 200)
+        self.assertTrue(dup_act.data["already_active"])
+        self.assertEqual(AppraisalPolicy.objects.filter(period=self.period_2).count(), 1)
+        audit_after = AuditEvent.objects.filter(event_type="appraisal_period_activated", object_id=str(self.period_2.pk)).count()
+        self.assertEqual(audit_before, audit_after)
+
+        # Verify faculty score, dashboard, and custom categories reflect period_2's policy (30 + 12 = 42)
+        self.client.force_authenticate(self.faculty)
+        score_p2 = self.client.get("/api/score/")
+        self.assertEqual(score_p2.status_code, 200)
+        self.assertEqual(score_p2.data["policy"]["id"], p2_approved.data["id"])
+        self.assertEqual(score_p2.data["total_score"], "42")
+
+        dash_p2 = self.client.get("/api/dashboard/")
+        self.assertEqual(dash_p2.status_code, 200)
+        self.assertEqual(dash_p2.data["active_period"]["id"], self.period_2.pk)
+        self.assertEqual(dash_p2.data["effective_policy"]["id"], p2_approved.data["id"])
+        self.assertEqual(dash_p2.data["score"]["total_score"], "42")
+
+        cats_p2 = self.client.get("/api/criteria/categories/")
+        self.assertEqual(cats_p2.status_code, 200)
+        self.assertIn("GRANT_LEAD", {c["category"] for c in cats_p2.data})
+
+        # Historical submission in period_1 remains untouched at 10.00 under period_1 v2
+        locked_p1 = AppraisalSubmission.objects.get(pk=sub_p1.data["id"])
+        self.assertEqual(locked_p1.policy_id, p1_v2.data["id"])
+        self.assertEqual(str(locked_p1.total_score), "10.00")
+
+        # 5. Activating period_3 (no approved policy) never borrows period_1/period_2 policies or auto-creates drafts
+        self.client.force_authenticate(self.admin)
+        # Create an unapproved draft for period_3 to verify DRAFT is never treated as effective
+        self.client.post("/api/policies/", {"period": self.period_3.pk, "rules": self.base_rules}, format="json")
+        act_p3 = self.client.post(f"/api/periods/{self.period_3.pk}/activate/", format="json")
+        self.assertEqual(act_p3.status_code, 200)
+        self.assertFalse(act_p3.data["has_effective_policy"])
+        self.assertIsNone(act_p3.data["effective_policy_id"])
+        self.assertIn("No approved appraisal policy", act_p3.data["policy_warning"])
+        self.assertEqual(AppraisalPolicy.objects.filter(period=self.period_3).count(), 1)
+        self.assertIsNone(get_effective_policy(self.period_3))
+
+        self.client.force_authenticate(self.faculty)
+        score_p3 = self.client.get("/api/score/")
+        self.assertEqual(score_p3.status_code, 200)
+        self.assertFalse(score_p3.data["policy"]["configured"])
+        self.assertIsNone(score_p3.data["policy"]["id"])
+        self.assertEqual(score_p3.data["total_score"], "0")
+        dash_p3 = self.client.get("/api/dashboard/")
+        self.assertEqual(dash_p3.status_code, 200)
+        self.assertFalse(dash_p3.data["active_period"]["has_effective_policy"])
+        self.assertIsNone(dash_p3.data["effective_policy"])
+
+        # Submitting under period_3 is rejected cleanly because no approved policy exists
+        blocked_sub = self.client.post("/api/submissions/submit/", {"faculty_statement": "No policy"}, format="json")
+        self.assertEqual(blocked_sub.status_code, 400)
