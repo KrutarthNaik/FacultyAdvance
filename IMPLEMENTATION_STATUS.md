@@ -1,6 +1,11 @@
 # Implementation Status — FacultyAdvance
 
 ## Features Implemented
+- **Administrator Policy Editing, Revisions & Safe Delete/Archive (`/criteria`):**
+  - Added `parent_policy` (`backend/core/models.py`, migration `0015`), `create_policy_revision()`, and `delete_or_archive_policy()` (`backend/core/services.py`) plus `POST /api/policies/{id}/revise/` and `DELETE /api/policies/{id}/` (`backend/core/views.py`, `backend/core/serializers.py`):
+    - Draft policies can be edited directly (including category labels, custom categories, points, and max caps); approved/active/superseded policies open as a linked editable revision without modifying original policies or historical score snapshots.
+    - Unused policies are permanently deleted; policies referenced by `AppraisalSubmission` records are safely archived (`status="RETIRED"`, `is_active=False`) preserving scores and audit trails. Deleting/archiving an active policy requires selecting a replacement approved policy or confirming leaving the period without an effective policy.
+  - Made `/criteria` the sole UI location for creating policies (removed the duplicate `Publish to active period` button from `AdminCriteriaTab`), added row `View`/`Edit`/`Delete` actions, delete/archive confirmation dialog, and automatic list refresh (`frontend/src/App.jsx`).
 - **Automatic Policy Activation for Active Appraisal Period:**
   - Extended `AppraisalPolicy` (`backend/core/models.py`, migration `0014`) with `is_active`, `activated_at`, `superseded_at`, `superseded_by`, and partial constraint `unique_active_policy_per_period` (at most one active policy per period).
   - Implemented `approve_and_activate_policy()`, `get_policy_lifecycle()`, and updated `get_approved_policy()` (`backend/core/services.py`) so approving an active-period policy draft atomically activates it, supersedes prior active/approved policies for that period, recalculates editable (`REVISION`/unsubmitted) scores, preserves locked submission scores/snapshots, keeps future-period policies `SCHEDULED` without displacing the active period's policy, and blocks duplicate/concurrent approvals via `select_for_update()`.
@@ -72,6 +77,7 @@
   - Read-only `department` on self-service profile APIs (`/api/auth/me/`); admin-only updates via `/api/users/{id}/` with audit logging.
 
 ## Files Modified
+- *(Policy editing, revisions & safe deletion)* `backend/core/models.py`, `backend/core/migrations/0015_appraisalpolicy_parent_policy.py`, `backend/core/services.py`, `backend/core/serializers.py`, `backend/core/views.py`, `backend/core/tests.py` (`PolicyApiTests`), `frontend/src/App.jsx`, `frontend/src/App.test.jsx`, `IMPLEMENTATION_STATUS.md`.
 - *(Automatic policy activation)* `backend/core/models.py`, `backend/core/migrations/0014_appraisalpolicy_activated_at_and_more.py`, `backend/core/services.py`, `backend/core/serializers.py`, `backend/core/views.py`, `backend/core/tests.py` (`PolicyApiTests`), `frontend/src/App.jsx`, `frontend/src/App.test.jsx`, `IMPLEMENTATION_STATUS.md`.
 - *(Custom appraisal categories & policy approval fix)* `backend/core/models.py`, `backend/core/migrations/0013_appraisalcriterion_label_alter_activity_category_and_more.py`, `backend/core/serializers.py`, `backend/core/services.py`, `backend/core/views.py`, `backend/core/tests.py` (`PolicyApiTests`, `ConfigurableAppraisalCriteriaTests`), `frontend/src/App.jsx`, `frontend/src/App.test.jsx`, `IMPLEMENTATION_STATUS.md`.
 - *(Registration attempt limit & 30s cooldown)* `backend/config/settings.py`, `backend/.env.example`, `backend/core/views.py`, `backend/core/tests.py`, `frontend/src/App.jsx`, `frontend/src/App.test.jsx`, `IMPLEMENTATION_STATUS.md`.
@@ -92,12 +98,14 @@
 - `IMPLEMENTATION_STATUS.md`: Updated implementation status.
 
 ## Database Migrations
+- `core/migrations/0015_appraisalpolicy_parent_policy.py` (applied cleanly via `manage.py migrate`).
 - `core/migrations/0014_appraisalpolicy_activated_at_and_more.py` (applied cleanly via `manage.py migrate`).
 - `core/migrations/0013_appraisalcriterion_label_alter_activity_category_and_more.py` (applied cleanly via `manage.py migrate`).
 - `core/migrations/0012_appraisalcriterion_max_points.py` (applied cleanly via `manage.py migrate`).
 - `core/migrations/0011_alter_review_options.py` (applied cleanly via `manage.py migrate`).
 
 ## Tests Performed
+- **Policy editing, revisions & safe deletion (latest):** `manage.py check` — 0 issues; `manage.py makemigrations --check --dry-run` — no pending changes; `manage.py test core.tests.PolicyAndAuditTests core.tests.PolicyApiTests core.tests.ConfigurableAppraisalCriteriaTests core.tests.AppraisalScoreSnapshotTests core.tests.DatabaseMigrationTests` — 21/21 passed (`OK`); `npm --prefix FacultyAdvance\frontend test` — 20/20 passed (`App.test.jsx`); `npm --prefix FacultyAdvance\frontend run build` — Vite v5.4.21 built cleanly (`1643 modules transformed`, 0 errors).
 - **Automatic policy activation (latest):** `manage.py check` — 0 issues; `manage.py makemigrations --check --dry-run` — no pending changes; `manage.py test core.tests.PolicyAndAuditTests core.tests.PolicyApiTests core.tests.ConfigurableAppraisalCriteriaTests core.tests.AppraisalScoreSnapshotTests core.tests.DatabaseMigrationTests` — 20/20 passed (`OK`); `npm --prefix FacultyAdvance\frontend test` — 20/20 passed (`App.test.jsx`); `npm --prefix FacultyAdvance\frontend run build` — Vite v5.4.21 built cleanly (`1643 modules transformed`, 0 errors).
 - **Custom appraisal categories & policy approval (latest):** `manage.py check` — 0 issues; `manage.py makemigrations --check --dry-run` — no pending changes; `manage.py test core.tests.PolicyAndAuditTests core.tests.PolicyApiTests core.tests.ConfigurableAppraisalCriteriaTests core.tests.AppraisalScoreSnapshotTests core.tests.DatabaseMigrationTests` — 19/19 passed (`OK`); `npm --prefix FacultyAdvance\frontend test` — 20/20 passed (`App.test.jsx`); `npm --prefix FacultyAdvance\frontend run build` — Vite v5.4.21 built cleanly (`1643 modules transformed`, 0 errors).
 - **Registration attempt limit & 30s cooldown (latest):** `manage.py check` — 0 issues; `manage.py test core.tests.AccountSecurityWorkflowTests core.tests.DeploymentSecurityTests` — 16/16 passed (`OK`); `npm --prefix FacultyAdvance\frontend test` — 19/19 passed (`App.test.jsx`); `npm --prefix FacultyAdvance\frontend run build` — Vite v5.4.21 built cleanly (`1643 modules transformed`, 0 errors).

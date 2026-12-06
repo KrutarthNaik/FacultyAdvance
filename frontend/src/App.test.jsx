@@ -844,9 +844,8 @@ describe('sign-in experience', () => {
       is_enabled: true,
     }))
 
-    await user.click(screen.getByRole('button', { name: 'Publish to active period' }))
-    await waitFor(() => expect(api.post).toHaveBeenCalledWith('criteria/apply_to_period/', {}))
-    expect(await screen.findByText(/Published configured criteria as approved policy version 2/i)).toBeVisible()
+    expect(screen.queryByRole('button', { name: 'Publish to active period' })).not.toBeInTheDocument()
+    expect(screen.getByRole('link', { name: /Manage policies/i })).toHaveAttribute('href', '/criteria')
     unmount()
 
     // Faculty score breakdown displays per-item points, category max cap, and capped indicator
@@ -1197,6 +1196,7 @@ describe('sign-in experience', () => {
         approved_by: 1,
         approved_by_name: 'University Admin',
         lifecycle_status: 'ACTIVE',
+        submission_count: 1,
         rules: baseRules,
       },
       {
@@ -1225,6 +1225,23 @@ describe('sign-in experience', () => {
       return Promise.reject(new Error(`Unexpected GET ${url}`))
     })
     api.post.mockImplementation((url, payload) => {
+      if (url === 'policies/6/revise/') {
+        const rev = {
+          id: 9,
+          period: 8,
+          period_name: 'Academic Year 2028-29',
+          period_is_active: true,
+          version: 3,
+          parent_policy: 6,
+          status: 'DRAFT',
+          is_active: false,
+          lifecycle_status: 'DRAFT',
+          submission_count: 0,
+          rules: baseRules,
+        }
+        policyList = [...policyList, rev]
+        return Promise.resolve({ data: rev })
+      }
       if (url === 'policies/7/approve/') {
         const updatedV2 = {
           id: 7,
@@ -1238,15 +1255,23 @@ describe('sign-in experience', () => {
           approved_by: 1,
           approved_by_name: 'University Admin',
           lifecycle_status: 'ACTIVE',
+          submission_count: 0,
           rules: payload.rules,
         }
         policyList = [
-          { ...policyList[0], is_active: false, superseded_at: '2026-04-02T10:00:00Z', lifecycle_status: 'SUPERSEDED' },
+          { ...policyList[0], is_active: false, superseded_at: '2026-04-02T10:00:00Z', lifecycle_status: 'SUPERSEDED', submission_count: 1 },
           updatedV2,
         ]
         return Promise.resolve({ data: updatedV2 })
       }
       return Promise.reject(new Error(`Unexpected POST ${url}`))
+    })
+    api.delete.mockImplementation((url) => {
+      if (url === 'policies/6/') {
+        policyList = policyList.map((p) => (p.id === 6 ? { ...p, status: 'RETIRED', is_active: false, lifecycle_status: 'RETIRED' } : p))
+        return Promise.resolve({ data: { action: 'archived', detail: 'Policy Version 1 was archived because existing appraisal submissions reference it.' } })
+      }
+      return Promise.reject(new Error(`Unexpected DELETE ${url}`))
     })
 
     const user = userEvent.setup()
@@ -1256,7 +1281,12 @@ describe('sign-in experience', () => {
     expect(screen.getByText('Version 1')).toBeVisible()
     expect(screen.getByText('Active')).toBeVisible()
 
-    await user.click(screen.getByRole('button', { name: 'View / edit' }))
+    // View opens read-only
+    await user.click(screen.getByRole('button', { name: 'View policy v1' }))
+    expect(screen.getByLabelText('Policy rules (JSON)')).toHaveAttribute('readonly')
+
+    // Edit on draft v2 opens editable mode
+    await user.click(screen.getByRole('button', { name: 'Edit policy v2' }))
     await user.type(screen.getByLabelText('Custom category code'), 'EXTRA')
     await user.type(screen.getByLabelText('Custom category label'), 'Extra Contribution')
     await user.click(screen.getByRole('button', { name: 'Add custom category' }))
@@ -1283,6 +1313,20 @@ describe('sign-in experience', () => {
     expect(await screen.findByText('Approved / Superseded')).toBeVisible()
     expect(screen.queryByRole('button', { name: 'Approve & lock' })).not.toBeInTheDocument()
     expect(screen.getByLabelText('Policy rules (JSON)')).toHaveAttribute('readonly')
+
+    // Edit on approved/superseded v1 calls revise endpoint
+    await user.click(screen.getByRole('button', { name: 'Edit policy v1' }))
+    await waitFor(() => expect(api.post).toHaveBeenCalledWith('policies/6/revise/', {}))
+    expect(await screen.findByText(/Created editable draft Version 3 from Version 1/i)).toBeVisible()
+
+    // Delete on submission-referenced v1 opens archive confirmation and archives safely
+    await user.click(screen.getByRole('button', { name: 'Delete policy v1' }))
+    expect(await screen.findByText(/Archive Version 1\?/i)).toBeVisible()
+    await user.click(screen.getByRole('button', { name: 'Confirm archive' }))
+    await waitFor(() => expect(api.delete).toHaveBeenCalledWith('policies/6/', {
+      data: { replacement_policy: null, confirm_no_effective_policy: false },
+    }))
+    expect(await screen.findByText(/Policy Version 1 was archived/i)).toBeVisible()
     unmount()
 
     // 2. Faculty sees dynamic EXTRA option in Activities category selector

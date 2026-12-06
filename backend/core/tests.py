@@ -1207,6 +1207,132 @@ class PolicyApiTests(APITestCase):
         no_active_approve = self.client.post(f"/api/policies/{v3_draft.data['id']}/approve/")
         self.assertEqual(no_active_approve.status_code, 400)
 
+    def test_policy_editing_revision_workflow_safe_deletion_archiving_and_permissions(self):
+        base_rules = {
+            cat: {"points_per_item": 5, "max_points": 20, "is_enabled": True}
+            for cat, _ in Activity.Category.choices
+        }
+        faculty = User.objects.create_user(
+            username="crud_faculty",
+            password="Password-123!",
+            role=User.Role.FACULTY,
+            department="Physics",
+            employee_code="CF001",
+            email_verified=True,
+        )
+        hod = User.objects.create_user(
+            username="crud_hod",
+            password="Password-123!",
+            role=User.Role.HOD,
+            department="Physics",
+            employee_code="CHOD01",
+            email_verified=True,
+        )
+
+        # 1. Edit draft directly
+        v1 = self.client.post("/api/policies/", {"rules": base_rules}, format="json")
+        self.assertEqual(v1.status_code, 201)
+        edited_rules = {**base_rules, "BOOK": {"points_per_item": 8, "max_points": 24, "is_enabled": True}}
+        draft_edit = self.client.patch(f"/api/policies/{v1.data['id']}/", {"rules": edited_rules}, format="json")
+        self.assertEqual(draft_edit.status_code, 200)
+        self.assertEqual(draft_edit.data["rules"]["BOOK"]["points_per_item"], 8)
+
+        # Approve v1 and submit an appraisal referencing v1
+        self.assertEqual(self.client.post(f"/api/policies/{v1.data['id']}/approve/").status_code, 200)
+        Activity.objects.create(
+            faculty=faculty,
+            category=Activity.Category.BOOK,
+            title="Reference Textbook",
+            activity_date=date(2026, 5, 10),
+            verification_status=Activity.Verification.VERIFIED,
+        )
+        self.client.force_authenticate(faculty)
+        sub_res = self.client.post("/api/submissions/submit/", {"faculty_statement": "v1 submission"}, format="json")
+        self.assertEqual(sub_res.status_code, 201)
+        self.assertEqual(sub_res.data["score_snapshot"]["total_score"], "8")
+
+        # Non-admin users cannot revise, edit, or delete policies
+        for non_admin in (faculty, hod):
+            self.client.force_authenticate(non_admin)
+            self.assertEqual(self.client.post(f"/api/policies/{v1.data['id']}/revise/").status_code, 403)
+            self.assertEqual(self.client.delete(f"/api/policies/{v1.data['id']}/").status_code, 403)
+
+        # 2. Revise approved policy -> creates new draft linked via parent_policy; historical v1 stays intact
+        self.client.force_authenticate(self.admin)
+        rev2 = self.client.post(f"/api/policies/{v1.data['id']}/revise/")
+        self.assertEqual(rev2.status_code, 201)
+        self.assertEqual(rev2.data["status"], AppraisalPolicy.Status.DRAFT)
+        self.assertEqual(rev2.data["version"], 2)
+        self.assertEqual(rev2.data["parent_policy"], v1.data["id"])
+
+        rev2_rules = {
+            **edited_rules,
+            "EXTRA": {"label": "Extra Merit", "points_per_item": 6, "max_points": 12, "is_enabled": True},
+        }
+        self.assertEqual(
+            self.client.patch(f"/api/policies/{rev2.data['id']}/", {"rules": rev2_rules}, format="json").status_code,
+            200,
+        )
+        self.assertEqual(self.client.post(f"/api/policies/{rev2.data['id']}/approve/").status_code, 200)
+
+        # Historical submission retains original v1 score and reference
+        sub_obj = AppraisalSubmission.objects.get(pk=sub_res.data["id"])
+        self.assertEqual(sub_obj.policy_id, v1.data["id"])
+        self.assertEqual(sub_obj.score_snapshot["total_score"], "8")
+
+        # Superseded v1 can also be revised into v3 draft
+        rev3 = self.client.post(f"/api/policies/{v1.data['id']}/revise/")
+        self.assertEqual(rev3.status_code, 201)
+        self.assertEqual(rev3.data["parent_policy"], v1.data["id"])
+
+        # 3. Permanently delete unused draft policy (v3)
+        del_unused = self.client.delete(f"/api/policies/{rev3.data['id']}/")
+        self.assertEqual(del_unused.status_code, 200)
+        self.assertEqual(del_unused.data["action"], "deleted")
+        self.assertFalse(AppraisalPolicy.objects.filter(pk=rev3.data["id"]).exists())
+
+        # 4. Active unused policy (v2) deletion without confirmation fails 400; with confirm_no_effective_policy deletes
+        blocked_active_del = self.client.delete(f"/api/policies/{rev2.data['id']}/")
+        self.assertEqual(blocked_active_del.status_code, 400)
+
+        # Create unused v4 approved & active, then delete with replacement=v1 -> activates v1
+        rev4 = self.client.post(f"/api/policies/{rev2.data['id']}/revise/")
+        self.assertEqual(rev4.status_code, 201)
+        self.assertEqual(self.client.post(f"/api/policies/{rev4.data['id']}/approve/").status_code, 200)
+        del_with_replacement = self.client.delete(
+            f"/api/policies/{rev4.data['id']}/",
+            {"replacement_policy": v1.data["id"]},
+            format="json",
+        )
+        self.assertEqual(del_with_replacement.status_code, 200)
+        self.assertEqual(del_with_replacement.data["action"], "deleted")
+        self.assertTrue(AppraisalPolicy.objects.get(pk=v1.data["id"]).is_active)
+
+        # 5. Referenced active policy (v1) is archived (not deleted), preserving submission FK and snapshot
+        archive_res = self.client.delete(
+            f"/api/policies/{v1.data['id']}/",
+            {"replacement_policy": rev2.data["id"]},
+            format="json",
+        )
+        self.assertEqual(archive_res.status_code, 200)
+        self.assertEqual(archive_res.data["action"], "archived")
+        v1_obj = AppraisalPolicy.objects.get(pk=v1.data["id"])
+        self.assertEqual(v1_obj.status, AppraisalPolicy.Status.RETIRED)
+        self.assertFalse(v1_obj.is_active)
+        self.assertTrue(AppraisalPolicy.objects.get(pk=rev2.data["id"]).is_active)
+        sub_obj.refresh_from_db()
+        self.assertEqual(sub_obj.policy_id, v1.data["id"])
+        self.assertEqual(sub_obj.score_snapshot["total_score"], "8")
+
+        # Archiving or deleting active rev2 with explicit no-effective confirmation succeeds cleanly
+        del_rev2 = self.client.delete(
+            f"/api/policies/{rev2.data['id']}/",
+            {"confirm_no_effective_policy": True},
+            format="json",
+        )
+        self.assertEqual(del_rev2.status_code, 200)
+        self.assertEqual(AppraisalPolicy.objects.filter(period=self.period, is_active=True).count(), 0)
+
 class DataRetentionTests(TestCase):
     @override_settings(NOTIFICATION_RETENTION_DAYS=30)
     def test_retention_command_is_dry_run_unless_explicitly_applied(self):

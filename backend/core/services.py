@@ -167,7 +167,7 @@ def get_policy_lifecycle(policy, active_period=None):
     if policy.status == AppraisalPolicy.Status.DRAFT:
         return "DRAFT", "Draft"
     if policy.status == AppraisalPolicy.Status.RETIRED:
-        return "RETIRED", "Retired"
+        return "RETIRED", "Archived"
     if policy.superseded_at is not None:
         return "SUPERSEDED", "Approved / Superseded"
     period = policy.period
@@ -287,6 +287,155 @@ def approve_and_activate_policy(*, policy_id, actor, rules=None):
         },
     )
     return policy
+
+
+@transaction.atomic
+def create_policy_revision(*, source_policy_id, actor):
+    """
+    Create a new editable draft policy linked to an existing policy without altering
+    the original approved/active/superseded policy or any historical submissions.
+    """
+    from copy import deepcopy
+    from django.db.models import Max
+
+    source = (
+        AppraisalPolicy.objects.select_for_update()
+        .select_related("period")
+        .get(pk=source_policy_id)
+    )
+    if source.status == AppraisalPolicy.Status.DRAFT:
+        raise ValidationError("Draft policies can be edited directly without creating a revision.")
+    if source.status == AppraisalPolicy.Status.RETIRED:
+        raise ValidationError("Archived policies cannot be revised directly; create a new draft or revise an approved policy.")
+
+    period = AppraisalPeriod.objects.select_for_update().get(pk=source.period_id)
+    next_version = (period.policies.aggregate(max_v=Max("version"))["max_v"] or 0) + 1
+    revision = AppraisalPolicy(
+        period=period,
+        version=next_version,
+        rules=deepcopy(source.rules or {}),
+        status=AppraisalPolicy.Status.DRAFT,
+        is_active=False,
+        parent_policy=source,
+    )
+    revision.save()
+    record_audit_event(
+        actor=actor,
+        event_type="appraisal_policy_revision_created",
+        instance=revision,
+        details={
+            "period_id": period.pk,
+            "version": revision.version,
+            "parent_policy_id": source.pk,
+            "parent_version": source.version,
+        },
+    )
+    return revision
+
+
+@transaction.atomic
+def delete_or_archive_policy(
+    *,
+    policy_id,
+    actor,
+    replacement_policy_id=None,
+    confirm_no_effective_policy=False,
+):
+    """
+    Permanently delete unused policies, or archive policies referenced by existing
+    appraisal submissions so historical records remain intact. If the policy is currently
+    active, requires either a replacement approved policy in the same period or explicit confirmation.
+    """
+    policy = (
+        AppraisalPolicy.objects.select_for_update()
+        .select_related("period")
+        .get(pk=policy_id)
+    )
+    period = AppraisalPeriod.objects.select_for_update().get(pk=policy.period_id)
+    was_active = bool(policy.is_active)
+    is_referenced = AppraisalSubmission.objects.filter(policy=policy).exists()
+
+    if policy.status == AppraisalPolicy.Status.RETIRED and is_referenced:
+        raise ValidationError("This policy is already archived because existing submissions reference it.")
+
+    replacement = None
+    if replacement_policy_id not in (None, ""):
+        replacement = (
+            AppraisalPolicy.objects.select_for_update()
+            .filter(
+                pk=replacement_policy_id,
+                period=period,
+                status=AppraisalPolicy.Status.APPROVED,
+            )
+            .exclude(pk=policy.pk)
+            .first()
+        )
+        if replacement is None:
+            raise ValidationError(
+                "Replacement policy must be another approved policy in the same appraisal period."
+            )
+
+    if was_active and replacement is None and not confirm_no_effective_policy:
+        raise ValidationError(
+            "Deleting or archiving an active policy requires selecting a replacement policy or confirming that the period will have no effective policy."
+        )
+
+    now = timezone.now()
+    policy_pk = policy.pk
+    policy_version = policy.version
+
+    if is_referenced:
+        AppraisalPolicy.objects.filter(pk=policy_pk).update(
+            status=AppraisalPolicy.Status.RETIRED,
+            is_active=False,
+            superseded_at=policy.superseded_at or now,
+            superseded_by=replacement if replacement is not None else policy.superseded_by,
+        )
+        action = "archived"
+        detail = f"Policy Version {policy_version} was archived because existing appraisal submissions reference it."
+        event_type = "appraisal_policy_archived"
+    else:
+        if was_active:
+            AppraisalPolicy.objects.filter(pk=policy_pk).update(is_active=False)
+        AppraisalPolicy.objects.filter(pk=policy_pk).delete()
+        action = "deleted"
+        detail = f"Policy Version {policy_version} was permanently deleted."
+        event_type = "appraisal_policy_deleted"
+
+    if replacement is not None:
+        AppraisalPolicy.objects.filter(
+            period=period,
+            is_active=True,
+        ).exclude(pk=replacement.pk).update(is_active=False)
+        AppraisalPolicy.objects.filter(pk=replacement.pk).update(
+            is_active=True,
+            activated_at=replacement.activated_at or (now if period.is_active else None),
+            superseded_at=None,
+            superseded_by=None,
+        )
+
+    if was_active and period.is_active:
+        recalculate_editable_submissions_for_period(period)
+
+    record_audit_event(
+        actor=actor,
+        event_type=event_type,
+        instance=period,
+        details={
+            "policy_id": policy_pk,
+            "period_id": period.pk,
+            "version": policy_version,
+            "was_active": was_active,
+            "referenced_by_submissions": is_referenced,
+            "replacement_policy_id": replacement.pk if replacement is not None else None,
+        },
+    )
+    return {
+        "action": action,
+        "detail": detail,
+        "policy_id": policy_pk,
+        "replacement_policy_id": replacement.pk if replacement is not None else None,
+    }
 
 
 def _fmt_score_decimal(value):

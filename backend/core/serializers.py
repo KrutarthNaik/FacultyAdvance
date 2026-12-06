@@ -511,6 +511,7 @@ class AppraisalPolicySerializer(serializers.ModelSerializer):
     period_name = serializers.CharField(source="period.name", read_only=True)
     period_is_active = serializers.BooleanField(source="period.is_active", read_only=True)
     approved_by_name = serializers.SerializerMethodField()
+    submission_count = serializers.SerializerMethodField()
     lifecycle_status = serializers.SerializerMethodField()
     lifecycle_label = serializers.SerializerMethodField()
 
@@ -528,6 +529,8 @@ class AppraisalPolicySerializer(serializers.ModelSerializer):
             "activated_at",
             "superseded_at",
             "superseded_by",
+            "parent_policy",
+            "submission_count",
             "approved_by",
             "approved_by_name",
             "approved_at",
@@ -544,6 +547,8 @@ class AppraisalPolicySerializer(serializers.ModelSerializer):
             "activated_at",
             "superseded_at",
             "superseded_by",
+            "parent_policy",
+            "submission_count",
             "approved_by",
             "approved_by_name",
             "approved_at",
@@ -565,6 +570,9 @@ class AppraisalPolicySerializer(serializers.ModelSerializer):
         if not obj.approved_by_id or not obj.approved_by:
             return None
         return obj.approved_by.get_full_name() or obj.approved_by.username
+
+    def get_submission_count(self, obj):
+        return obj.submissions.count()
 
     def get_lifecycle_status(self, obj):
         return get_policy_lifecycle(obj, active_period=self._active_period())[0]

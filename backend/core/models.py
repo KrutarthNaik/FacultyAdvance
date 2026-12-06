@@ -544,6 +544,13 @@ class AppraisalPolicy(models.Model):
         on_delete=models.SET_NULL,
         related_name="superseded_policies",
     )
+    parent_policy = models.ForeignKey(
+        "self",
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="revisions",
+    )
     approved_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         null=True,

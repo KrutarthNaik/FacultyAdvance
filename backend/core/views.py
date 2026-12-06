@@ -46,6 +46,8 @@ from .services import (
     build_institutional_analytics,
     build_rules_from_criteria,
     calculate_appraisal,
+    create_policy_revision,
+    delete_or_archive_policy,
     get_active_appraisal_period,
     get_approved_policy,
     get_available_categories,
@@ -1219,8 +1221,8 @@ class CriterionViewSet(ModelViewSet):
 class AppraisalPolicyViewSet(ModelViewSet):
     serializer_class = AppraisalPolicySerializer
     permission_classes = [IsAdminRole]
-    queryset = AppraisalPolicy.objects.select_related("period", "approved_by")
-    http_method_names = ["get", "post", "patch", "head", "options"]
+    queryset = AppraisalPolicy.objects.select_related("period", "approved_by", "parent_policy")
+    http_method_names = ["get", "post", "patch", "delete", "head", "options"]
 
     def perform_create(self, serializer):
         policy = serializer.save()
@@ -1261,6 +1263,45 @@ class AppraisalPolicyViewSet(ModelViewSet):
             )
             return Response({"detail": msg}, status=err_status)
         return Response(self.get_serializer(policy).data)
+
+    @action(detail=True, methods=["post"])
+    def revise(self, request, pk=None):
+        policy_obj = self.get_object()
+        try:
+            revision = create_policy_revision(
+                source_policy_id=policy_obj.pk,
+                actor=request.user,
+            )
+        except DjangoValidationError as error:
+            msg = error.messages[0] if hasattr(error, "messages") and error.messages else str(error)
+            return Response({"detail": msg}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(self.get_serializer(revision).data, status=status.HTTP_201_CREATED)
+
+    def destroy(self, request, *args, **kwargs):
+        policy_obj = self.get_object()
+        payload = request.data if isinstance(request.data, dict) else {}
+        replacement_id = (
+            payload.get("replacement_policy")
+            if payload.get("replacement_policy") is not None
+            else request.query_params.get("replacement_policy")
+        )
+        raw_confirm = (
+            payload.get("confirm_no_effective_policy")
+            if "confirm_no_effective_policy" in payload
+            else request.query_params.get("confirm_no_effective_policy")
+        )
+        confirm_no_effective = str(raw_confirm).lower() in {"1", "true", "yes"}
+        try:
+            result = delete_or_archive_policy(
+                policy_id=policy_obj.pk,
+                actor=request.user,
+                replacement_policy_id=replacement_id,
+                confirm_no_effective_policy=confirm_no_effective,
+            )
+        except DjangoValidationError as error:
+            msg = error.messages[0] if hasattr(error, "messages") and error.messages else str(error)
+            return Response({"detail": msg}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(result, status=status.HTTP_200_OK)
 
 def _sanitize_csv_cell(value):
     text = "" if value is None else str(value)
