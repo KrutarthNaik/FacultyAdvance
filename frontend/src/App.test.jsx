@@ -1581,4 +1581,38 @@ describe('sign-in experience', () => {
     await user.click(confirmArchiveBtn)
     expect(await screen.findByText(/was archived because existing submissions or policies reference it/i)).toBeVisible()
   })
+
+  it('renders the redesigned Figma shell with tagline, breadcrumbs, role-scoped sidebar sections, and mobile menu toggle', async () => {
+    localStorage.setItem('access_token', 'hod-token')
+    window.history.replaceState({}, '', '/')
+
+    api.get.mockImplementation((url) => {
+      if (url === 'auth/me/') {
+        return Promise.resolve({
+          data: { id: 9, username: 'hod.cs', first_name: 'Ramesh', last_name: 'Verma', role: 'HOD', department: 'Computer Science' },
+        })
+      }
+      if (url === 'notifications/') return Promise.resolve({ data: { count: 0, unread_count: 0, results: [] } })
+      if (url === 'dashboard/') {
+        return Promise.resolve({
+          data: { role: 'HOD', faculty_count: 14, submission_count: 10, pending_count: 4, approved_count: 5, rejected_count: 1 },
+        })
+      }
+      return Promise.reject(new Error(`Unexpected GET ${url}`))
+    })
+
+    const user = userEvent.setup()
+    render(<BrowserRouter><App /></BrowserRouter>)
+
+    expect(await screen.findByText('Academic Excellence. Simplified.')).toBeVisible()
+    expect(screen.getAllByText('REVIEW WORKSPACE')).toHaveLength(2)
+    expect(screen.getByRole('navigation', { name: 'Breadcrumb' })).toHaveTextContent('FacultyAdvance/REVIEW WORKSPACE/Overview')
+    expect(screen.queryByRole('link', { name: 'Administration' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: 'Criteria' })).not.toBeInTheDocument()
+
+    const menuBtn = screen.getByRole('button', { name: 'Toggle navigation menu' })
+    expect(menuBtn).toHaveAttribute('aria-expanded', 'false')
+    await user.click(menuBtn)
+    expect(menuBtn).toHaveAttribute('aria-expanded', 'true')
+  })
 })
