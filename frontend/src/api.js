@@ -27,6 +27,7 @@ const api = axios.create({
   baseURL: resolveApiBaseUrl(),
   timeout: 15000,
 })
+let activeRefreshPromise = null
 api.interceptors.request.use((config) => {
   const token = localStorage.getItem('access_token')
   if (token) config.headers.Authorization = `Bearer ${token}`
@@ -34,15 +35,37 @@ api.interceptors.request.use((config) => {
 })
 api.interceptors.response.use((response) => response, async (error) => {
   const original = error.config
-  if (error.response?.status === 401 && !original?._retry && localStorage.getItem('refresh_token')) {
+  const requestUrl = String(original?.url || '')
+  if (
+    error.response?.status === 401
+    && !original?._retry
+    && !requestUrl.includes('auth/token/')
+    && localStorage.getItem('refresh_token')
+  ) {
     original._retry = true
     try {
-      const refreshed = await axios.post(`${api.defaults.baseURL}auth/token/refresh/`, { refresh: localStorage.getItem('refresh_token') })
-      localStorage.setItem('access_token', refreshed.data.access)
-      original.headers.Authorization = `Bearer ${refreshed.data.access}`
+      if (!activeRefreshPromise) {
+        activeRefreshPromise = axios.post(
+          `${api.defaults.baseURL}auth/token/refresh/`,
+          { refresh: localStorage.getItem('refresh_token') },
+          { timeout: 15000 },
+        ).then((refreshed) => {
+          localStorage.setItem('access_token', refreshed.data.access)
+          if (refreshed.data.refresh) {
+            localStorage.setItem('refresh_token', refreshed.data.refresh)
+          }
+          return refreshed.data.access
+        }).finally(() => {
+          activeRefreshPromise = null
+        })
+      }
+      const nextAccess = await activeRefreshPromise
+      original.headers = original.headers || {}
+      original.headers.Authorization = `Bearer ${nextAccess}`
       return api(original)
     } catch {
-      localStorage.clear()
+      localStorage.removeItem('access_token')
+      localStorage.removeItem('refresh_token')
       window.location.href = '/login'
     }
   }

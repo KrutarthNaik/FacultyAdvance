@@ -31,15 +31,17 @@ Add backend secrets through the Vercel backend project's Environment Variables.
 
 ## 2. Create the Django backend project
 
-Import the repository into Vercel and set **Root Directory** to `backend`.
-Vercel detects `manage.py` and the configured WSGI application. The backend's
-`requirements.txt` contains the Python dependencies. Add the environment
-variables below to the appropriate Vercel environments:
+Import the repository into Vercel and set:
+- **Root Directory**: `backend`
+- **Framework Preset**: Other / Python (Vercel auto-detects `manage.py` + `config/wsgi.py` on Python 3.12 from `.python-version`)
+- **Install Command**: Default (`pip install -r requirements.txt`)
+
+Add the **required** environment variables below to the Vercel backend project:
 
 | Variable | Value |
 |---|---|
 | `DEBUG` | `False` |
-| `VERCEL` | Set automatically by Vercel; do not set manually |
+| `VERCEL` | Set automatically by Vercel (`1`); do not set manually |
 | `SECRET_KEY` | At least 50 random characters, stored as a secret |
 | `DATABASE_URL` | Managed PostgreSQL URL with `sslmode=verify-full` |
 | `DATABASE_CONN_MAX_AGE` | `0` unless the selected managed pooler recommends otherwise |
@@ -51,15 +53,17 @@ variables below to the appropriate Vercel environments:
 | `USE_S3_STORAGE` | `True` |
 | `AWS_STORAGE_BUCKET_NAME` | Private bucket name |
 | `AWS_S3_REGION_NAME` | Bucket region |
+| `AWS_S3_ENDPOINT_URL` | Optional HTTPS endpoint URL for Cloudflare R2 / Backblaze B2 / MinIO |
 | `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | Storage credentials, or the provider's supported identity mechanism |
-| `EMAIL_BACKEND` | Approved Django email backend |
+| `EMAIL_BACKEND` | Approved Django email backend (`django.core.mail.backends.smtp.EmailBackend`) |
 | `DEFAULT_FROM_EMAIL` | Verified sender address |
 | `EMAIL_HOST` / `EMAIL_PORT` | SMTP host and port when using Django's SMTP backend |
 | `EMAIL_HOST_USER` / `EMAIL_HOST_PASSWORD` | SMTP credentials when required by the provider |
 | `EMAIL_USE_TLS` / `EMAIL_USE_SSL` | Enable the provider's required transport security (never both) |
+| `EMAIL_TIMEOUT` | `10` (prevents hung serverless invocations if SMTP stalls) |
 | `PASSWORD_RESET_FRONTEND_URL` | `https://<frontend-domain>/reset-password` |
 | `EMAIL_VERIFICATION_FRONTEND_URL` | `https://<frontend-domain>/verify-email` |
-| `PUBLIC_REGISTRATION_ENABLED` | `False` unless institution explicitly approves it |
+| `PUBLIC_REGISTRATION_ENABLED` | `False` unless institution explicitly approves self-registration |
 
 Configure the backend's `ALLOWED_HOSTS` with the exact deployed API host. The
 runtime also adds Vercel's `VERCEL_URL` for the current deployment. For previews,
@@ -107,10 +111,13 @@ Do not run `seed_demo` in production.
 
 ## 4. Create the Vite frontend project
 
-Create a second Vercel project using the same repository with **Root Directory**
-set to `frontend`. Use the default Vite install/build settings (`npm ci` and
-`npm run build`). The included `vercel.json` rewrites SPA routes such as
-`/criteria` to `index.html`.
+Create a second Vercel project using the same repository with:
+- **Root Directory**: `frontend`
+- **Framework Preset**: `Vite`
+- **Build Command**: `npm run build`
+- **Output Directory**: `dist`
+
+The included `vercel.json` sets security headers (`X-Content-Type-Options`, `Referrer-Policy`, `X-Frame-Options`, `Strict-Transport-Security`, `Permissions-Policy`) and rewrites SPA routes such as `/criteria` and `/administration` to `/index.html`.
 
 Set these frontend **build-time** variables:
 
@@ -136,7 +143,17 @@ The Vite configuration fails the Vercel build if `VITE_API_URL` is missing.
 After setting it, redeploy the frontend because Vite embeds this value into the
 static build.
 
-## 5. Verify deployment
+## 5. Deployment order, monitoring & rollback
+
+### Recommended deployment order
+1. Provision managed PostgreSQL (`sslmode=verify-full`), TLS Redis (`rediss://`), private S3 bucket, and SMTP credentials.
+2. Create the Vercel **backend** project (`Root Directory: backend`), configure all required backend environment variables, and run the initial deployment so it receives its production HTTPS domain.
+3. From a trusted operator shell/CI with the production env vars set, run:
+   `python manage.py migrate --noinput` and `python manage.py check --deploy`, then create the initial verified administrator account via `createsuperuser` or provisioning script.
+4. Create the Vercel **frontend** project (`Root Directory: frontend`), set `VITE_API_URL=https://<backend-domain>/api/` and `VITE_EVIDENCE_UPLOAD_MAX_MB=4`, and deploy.
+5. Add the final frontend HTTPS origin to the backend's `FRONTEND_ORIGINS`, `CSRF_TRUSTED_ORIGINS`, and callback URLs (`PASSWORD_RESET_FRONTEND_URL`, `EMAIL_VERIFICATION_FRONTEND_URL`, optional `GOOGLE_SSO_FRONTEND_CALLBACK`), then redeploy the backend if updated.
+
+### Verify deployment
 
 After deploy:
 
@@ -144,12 +161,18 @@ After deploy:
 2. Check the frontend login screen and API sign-in request in browser developer
    tools; verify there are no CORS, CSRF, or mixed-content errors.
 3. Test email verification and reset delivery, account provisioning, policy
-   creation/approval, a small evidence upload/download, and a PDF report.
+   creation/approval, a small evidence upload/download (`<= 4 MiB`), and a PDF report.
 4. Confirm uploaded objects remain available after a new deployment, and verify
    that bucket objects are not publicly readable.
-5. Test the production domain with `python manage.py check --deploy`.
-6. Configure database backup/restore, Redis availability, storage lifecycle,
-   monitoring, and an incident/rollback procedure.
+5. Test the production configuration with `python manage.py check --deploy`.
+
+### Monitoring, backups & rollback
+- **Vercel Logs**: Inspect backend errors (`core`, `django.request`, `django.security` emitted via stdout/stderr) in **Vercel Dashboard -> Backend Project -> Logs** or with `vercel logs <deployment-url>` via Vercel CLI.
+- **Database Backups**: Enable automated point-in-time recovery (PITR) or scheduled `pg_dump --format=custom --no-owner` snapshots before running any schema migration; periodically test restores into a staging branch.
+- **Rollback**: Use **Vercel Dashboard -> Deployments -> Instant Rollback** on the affected frontend or backend project to revert code within seconds. Always author backwards-compatible, additive Django migrations so an instant code rollback does not break against newly migrated PostgreSQL columns.
+- **Vercel Serverless Limitations & Container Alternative**:
+  - **Payload Size**: Vercel Functions enforce a 4.5 MB request/response body cap (`EVIDENCE_UPLOAD_MAX_BYTES` defaults to 4 MiB).
+  - **Malware Scanning**: ClamAV (`MALWARE_SCANNER=clamd|clamscan`) cannot run inside Vercel Python Functions and defaults to `disabled`. If 10 MB+ direct uploads or inline ClamAV scanning are mandatory, deploy the `backend/Dockerfile` to a container platform (Google Cloud Run, Render, Railway, or Fly.io) alongside the Vercel Vite frontend.
 
 Vercel can host the frontend and Django Function, but this guide does not
 provision external services, transfer production data, select institutional

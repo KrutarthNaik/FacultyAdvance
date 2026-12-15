@@ -28,7 +28,8 @@ if IS_VERCEL and os.environ.get("VERCEL_URL"):
 INSTALLED_APPS = [
     "django.contrib.admin", "django.contrib.auth", "django.contrib.contenttypes",
     "django.contrib.sessions", "django.contrib.messages", "django.contrib.staticfiles",
-    "corsheaders", "rest_framework", "rest_framework_simplejwt", "core",
+    "corsheaders", "rest_framework", "rest_framework_simplejwt",
+    "rest_framework_simplejwt.token_blacklist", "core",
 ]
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
@@ -87,7 +88,11 @@ if REDIS_URL:
         "default": {
             "BACKEND": "django_redis.cache.RedisCache",
             "LOCATION": REDIS_URL,
-            "OPTIONS": {"CLIENT_CLASS": "django_redis.client.DefaultClient"},
+            "OPTIONS": {
+                "CLIENT_CLASS": "django_redis.client.DefaultClient",
+                "SOCKET_CONNECT_TIMEOUT": 5,
+                "SOCKET_TIMEOUT": 5,
+            },
         }
     }
 else:
@@ -118,6 +123,7 @@ EMAIL_SETTINGS = build_email_config(
     use_tls=config("EMAIL_USE_TLS", default=False, cast=bool),
     use_ssl=config("EMAIL_USE_SSL", default=False, cast=bool),
     default_from_email=config("DEFAULT_FROM_EMAIL", default="").strip(),
+    timeout=config("EMAIL_TIMEOUT", default=10, cast=int),
 )
 globals().update(EMAIL_SETTINGS)
 EMAIL_ALERTS_ENABLED = config("EMAIL_ALERTS_ENABLED", default=True, cast=bool)
@@ -283,6 +289,8 @@ if IS_VERCEL and EVIDENCE_UPLOAD_MAX_BYTES > 4 * 1024 * 1024:
     raise ImproperlyConfigured(
         "EVIDENCE_UPLOAD_MAX_BYTES cannot exceed 4 MiB on Vercel Functions."
     )
+DATA_UPLOAD_MAX_MEMORY_SIZE = EVIDENCE_UPLOAD_MAX_BYTES + 262_144
+FILE_UPLOAD_MAX_MEMORY_SIZE = EVIDENCE_UPLOAD_MAX_BYTES
 
 REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": ("rest_framework_simplejwt.authentication.JWTAuthentication",),
@@ -321,9 +329,39 @@ if not DEBUG:
     SIMPLE_JWT["REFRESH_TOKEN_LIFETIME"] = timedelta(days=1)
     SIMPLE_JWT["ROTATE_REFRESH_TOKENS"] = True
     SIMPLE_JWT["BLACKLIST_AFTER_ROTATION"] = True
-    INSTALLED_APPS.append("rest_framework_simplejwt.token_blacklist")
-    MIDDLEWARE.insert(1, "django.middleware.security.SecurityMiddleware")
-    MIDDLEWARE = list(dict.fromkeys(MIDDLEWARE))
+
+LOGGING = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "formatters": {
+        "standard": {
+            "format": "[%(asctime)s] %(levelname)s %(name)s: %(message)s",
+        },
+    },
+    "handlers": {
+        "console": {
+            "class": "logging.StreamHandler",
+            "formatter": "standard",
+        },
+    },
+    "loggers": {
+        "core": {
+            "handlers": ["console"],
+            "level": "INFO" if DEBUG else "WARNING",
+            "propagate": False,
+        },
+        "django.request": {
+            "handlers": ["console"],
+            "level": "WARNING",
+            "propagate": False,
+        },
+        "django.security": {
+            "handlers": ["console"],
+            "level": "WARNING",
+            "propagate": False,
+        },
+    },
+}
 
 SESSION_COOKIE_HTTPONLY = True
 SESSION_COOKIE_SAMESITE = "Lax"

@@ -219,7 +219,8 @@ through Vercel Environment Variables. Run migrations once against the production
 database before opening the deployment to users.
 
 See [docs/vercel-deployment.md](docs/vercel-deployment.md) for the complete
-environment-variable list and verification checklist.
+environment-variable checklist, deployment order, log monitoring, backup/rollback
+procedure, and serverless upload/ClamAV notes.
 
 ### Demo logins
 
@@ -243,7 +244,8 @@ Authorization: Bearer <access_token>
 |---|---|---|
 | POST | `auth/register/` | Register a faculty account when public registration is enabled |
 | POST | `auth/token/` | Obtain access and refresh JWT tokens |
-| POST | `auth/token/refresh/` | Refresh an access token |
+| POST | `auth/token/refresh/` | Refresh an access token (rotates refresh token in production) |
+| POST | `auth/logout/` | Blacklist the supplied refresh token and audit logout |
 | GET | `auth/google/start/` | Begin Google Workspace OpenID Connect sign-in (when configured) |
 | GET | `auth/google/callback/` | Complete Google sign-in and issue a short-lived one-time SPA ticket |
 | POST | `auth/google/complete/` | Exchange a one-time SSO ticket for JWTs |

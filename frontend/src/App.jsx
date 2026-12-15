@@ -324,7 +324,17 @@ function App() {
     localStorage.setItem('access_token', data.access); localStorage.setItem('refresh_token', data.refresh)
     const me = await api.get('auth/me/'); setUser(me.data); navigate('/')
   }
-  const logout = () => { localStorage.clear(); setUser(null); setRecentNotifications([]); setUnreadCount(0); navigate('/login') }
+  const logout = () => {
+    const refresh = localStorage.getItem('refresh_token')
+    if (refresh && localStorage.getItem('access_token')) {
+      api.post('auth/logout/', { refresh }).catch(() => {})
+    }
+    localStorage.clear()
+    setUser(null)
+    setRecentNotifications([])
+    setUnreadCount(0)
+    navigate('/login')
+  }
   if (loading) return <div className="loading-screen">Loading FacultyAdvance…</div>
   if (!user) return <Routes><Route path="/register" element={<Register />} /><Route path="/reset-password" element={<PasswordRecovery />} /><Route path="/verify-email" element={<VerifyEmailPage />} /><Route path="/resend-verification" element={<ResendVerificationPage />} /><Route path="/sso/callback" element={<GoogleSSOCallback onLogin={setUser} />} /><Route path="*" element={<Login onLogin={login} />} /></Routes>
   const isReviewer = user.role !== 'FACULTY'
@@ -426,7 +436,7 @@ function App() {
 
 function Login({ onLogin }) {
   const [username,setUsername]=useState(''); const [password,setPassword]=useState(''); const [error,setError]=useState(''); const [busy,setBusy]=useState(false)
-  const submit=async e=>{e.preventDefault();setError('');setBusy(true);try{await onLogin(username,password)}catch(error){setError(error.response?.data?.detail||'Unable to sign in. Check your username and password.')}finally{setBusy(false)}}
+  const submit=async e=>{e.preventDefault();setError('');setBusy(true);try{await onLogin(username,password)}catch(error){const st=error?.response?.status;setError(st===404||st===405?'Login API endpoint (/api/auth/token/) was not found. Verify the FacultyAdvance Django backend is running on the configured port.':(error.response?.data?.detail||'Unable to sign in. Check your username and password.'))}finally{setBusy(false)}}
   return <div className="auth-layout"><div className="auth-showcase"><div className="brand light"><div className="brand-mark"><GraduationCap size={22}/></div><div><b>FacultyAdvance</b><span>Academic Excellence. Simplified.</span></div></div><div className="showcase-copy"><span className="eyebrow light-text">A SMARTER WAY TO GROW</span><h1>Every achievement.<br/>One academic profile.</h1><p>Bring teaching, research and institutional contributions together in one transparent appraisal workspace.</p><div className="showcase-stats"><div><b>01</b><span>Unified record</span></div><div><b>02</b><span>Evidence-led review</span></div><div><b>03</b><span>Career progression</span></div></div></div><div className="showcase-footer">Faculty appraisal · Research discovery · Digital reporting</div></div><div className="auth-form-wrap"><form className="auth-card" onSubmit={submit}><span className="eyebrow">WELCOME BACK</span><h2>Sign in to your account</h2><p className="muted">Use your university faculty portal credentials.</p>{error&&<div className="alert error" role="alert">{error}</div>}<label>Username<input value={username} onChange={e=>setUsername(e.target.value)} autoComplete="username" required placeholder="Enter username"/></label><label>Password<input type="password" value={password} onChange={e=>setPassword(e.target.value)} autoComplete="current-password" required placeholder="Enter password"/></label><button className="primary-btn full" disabled={busy}>{busy?'Signing in…':'Sign in'}<ChevronRight size={17}/></button><a className="secondary-btn full" href={`${api.defaults.baseURL}auth/google/start/`}>Continue with Google Workspace</a><p className="hint">Available to existing accounts in your configured Workspace domain.</p><p className="auth-switch"><Link to="/reset-password">Forgot password?</Link></p><p className="auth-switch">Need an account? <Link to="/register">Faculty registration</Link></p><p className="auth-switch"><Link to="/resend-verification">Resend email verification</Link></p></form></div></div>
 }
 

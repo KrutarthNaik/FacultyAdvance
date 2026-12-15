@@ -210,6 +210,12 @@ class EmailConfigurationTests(SimpleTestCase):
                 default_from_email="noreply@example.edu",
             )
 
+    def test_email_timeout_validation_and_default(self):
+        cfg = build_email_config(debug=True)
+        self.assertEqual(cfg["EMAIL_TIMEOUT"], 10)
+        with self.assertRaisesMessage(ImproperlyConfigured, "EMAIL_TIMEOUT"):
+            build_email_config(debug=True, timeout=0)
+
 
 class ProductionSecretConfigurationTests(SimpleTestCase):
     def test_development_secret_is_rejected_when_debug_is_disabled(self):
@@ -4933,3 +4939,130 @@ class AppraisalPeriodManagementTests(APITestCase):
         self.assertEqual(confirm_del_p3.status_code, 200)
         self.assertEqual(confirm_del_p3.data["action"], "deleted")
         self.assertEqual(AppraisalPeriod.objects.filter(is_active=True).count(), 0)
+
+
+class ProductionHardeningTests(APITestCase):
+    def setUp(self):
+        self.faculty = User.objects.create_user(
+            username="prod_fac",
+            password="StrongPassword-123!",
+            role=User.Role.FACULTY,
+            department="Computer Science",
+            employee_code="PF001",
+            email="prod_fac@example.edu",
+            email_verified=True,
+        )
+        self.admin = User.objects.create_user(
+            username="prod_adm",
+            password="StrongPassword-123!",
+            role=User.Role.ADMIN,
+            employee_code="PA001",
+            email="prod_adm@example.edu",
+            email_verified=True,
+        )
+        self.period = AppraisalPeriod.objects.create(
+            name="AY 2026-27",
+            start_date=date(2026, 4, 1),
+            end_date=date(2027, 3, 31),
+            is_active=True,
+        )
+        rules = {
+            cat: {"points_per_item": 5, "max_points": 20, "is_enabled": True}
+            for cat, _ in Activity.Category.choices
+        }
+        policy = AppraisalPolicy.objects.create(
+            period=self.period,
+            version=1,
+            rules=rules,
+            status=AppraisalPolicy.Status.APPROVED,
+            is_active=True,
+            approved_by=self.admin,
+            approved_at=timezone.now(),
+            activated_at=timezone.now(),
+        )
+        self.submission = AppraisalSubmission.objects.create(
+            faculty=self.faculty,
+            period=self.period,
+            policy=policy,
+            status=AppraisalSubmission.Status.SUBMITTED,
+            total_score=0,
+        )
+
+    def test_external_research_endpoints_validate_inputs_and_do_not_leak_exception_text(self):
+        import requests as py_requests
+
+        self.client.force_authenticate(self.faculty)
+
+        bad_orcid = self.client.get("/api/research/orcid/profile/", {"orcid_id": "../admin/secret"})
+        self.assertEqual(bad_orcid.status_code, 400)
+        self.assertIn("ORCID iD", bad_orcid.data["detail"])
+
+        bad_doi = self.client.post("/api/research/crossref/import/", {"doi": "javascript:alert(1)"}, format="json")
+        self.assertEqual(bad_doi.status_code, 400)
+        self.assertIn("valid DOI", bad_doi.data["detail"])
+
+        with patch("core.views.requests.get", side_effect=py_requests.Timeout("internal host timeout 10.0.0.5")):
+            orcid_search = self.client.get("/api/research/orcid/search/", {"q": "machine learning"})
+            self.assertEqual(orcid_search.status_code, 502)
+            self.assertNotIn("error", orcid_search.data)
+            self.assertNotIn("10.0.0.5", str(orcid_search.data))
+
+            orcid_profile = self.client.get("/api/research/orcid/profile/", {"orcid_id": "0000-0002-1825-0097"})
+            self.assertEqual(orcid_profile.status_code, 502)
+            self.assertNotIn("error", orcid_profile.data)
+            self.assertNotIn("10.0.0.5", str(orcid_profile.data))
+
+            crossref_search = self.client.get("/api/research/crossref/", {"q": "neural"})
+            self.assertEqual(crossref_search.status_code, 502)
+            self.assertNotIn("error", crossref_search.data)
+            self.assertNotIn("10.0.0.5", str(crossref_search.data))
+
+            crossref_import = self.client.post(
+                "/api/research/crossref/import/",
+                {"doi": "10.1000/test.doi"},
+                format="json",
+            )
+            self.assertEqual(crossref_import.status_code, 400)
+            self.assertNotIn("error", crossref_import.data)
+            self.assertNotIn("10.0.0.5", str(crossref_import.data))
+
+    def test_sensitive_export_endpoints_include_no_store_and_nosniff_headers(self):
+        self.client.force_authenticate(self.faculty)
+        export_res = self.client.get("/api/auth/me/export/")
+        self.assertEqual(export_res.status_code, 200)
+        self.assertEqual(export_res["Cache-Control"], "private, no-store")
+        self.assertEqual(export_res["X-Content-Type-Options"], "nosniff")
+
+        sub_pdf = self.client.get(f"/api/submissions/{self.submission.pk}/pdf/")
+        self.assertEqual(sub_pdf.status_code, 200)
+        self.assertEqual(sub_pdf["Cache-Control"], "private, no-store")
+        self.assertEqual(sub_pdf["X-Content-Type-Options"], "nosniff")
+
+        self.client.force_authenticate(self.admin)
+        csv_res = self.client.get("/api/submissions/export_csv/")
+        self.assertEqual(csv_res.status_code, 200)
+        self.assertEqual(csv_res["Cache-Control"], "private, no-store")
+        self.assertEqual(csv_res["X-Content-Type-Options"], "nosniff")
+
+        cons_pdf = self.client.get("/api/submissions/consolidated_pdf/")
+        self.assertEqual(cons_pdf.status_code, 200)
+        self.assertEqual(cons_pdf["Cache-Control"], "private, no-store")
+        self.assertEqual(cons_pdf["X-Content-Type-Options"], "nosniff")
+
+    def test_logout_blacklists_refresh_token(self):
+        token_res = self.client.post(
+            "/api/auth/token/",
+            {"username": "prod_fac", "password": "StrongPassword-123!"},
+            format="json",
+        )
+        self.assertEqual(token_res.status_code, 200)
+        access = token_res.data["access"]
+        refresh = token_res.data["refresh"]
+
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {access}")
+        logout_res = self.client.post("/api/auth/logout/", {"refresh": refresh}, format="json")
+        self.assertEqual(logout_res.status_code, 200)
+
+        self.client.credentials()
+        refresh_after = self.client.post("/api/auth/token/refresh/", {"refresh": refresh}, format="json")
+        self.assertEqual(refresh_after.status_code, 401)

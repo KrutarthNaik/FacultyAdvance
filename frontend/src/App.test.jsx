@@ -1615,4 +1615,48 @@ describe('sign-in experience', () => {
     await user.click(menuBtn)
     expect(menuBtn).toHaveAttribute('aria-expanded', 'true')
   })
+
+  it('persists rotated refresh tokens and deduplicates concurrent 401 refresh calls', async () => {
+    const axiosModule = await vi.importActual('axios')
+    const axiosDefault = axiosModule.default
+    const { default: realApi } = await vi.importActual('./api')
+
+    localStorage.setItem('access_token', 'expired-access')
+    localStorage.setItem('refresh_token', 'refresh-v1')
+
+    const originalAdapter = realApi.defaults.adapter
+    let attemptCount = 0
+    realApi.defaults.adapter = async (config) => {
+      attemptCount += 1
+      if (config.headers?.Authorization === 'Bearer access-v2') {
+        return { data: { ok: true, url: config.url }, status: 200, statusText: 'OK', headers: {}, config }
+      }
+      const err = new Error('Unauthorized')
+      err.config = config
+      err.response = { status: 401, data: { detail: 'Token expired' }, headers: {}, config }
+      throw err
+    }
+
+    const postSpy = vi.spyOn(axiosDefault, 'post').mockResolvedValueOnce({
+      data: { access: 'access-v2', refresh: 'refresh-v2' },
+    })
+
+    try {
+      const [r1, r2] = await Promise.all([realApi.get('dashboard/'), realApi.get('notifications/')])
+      expect(r1.data.ok).toBe(true)
+      expect(r2.data.ok).toBe(true)
+      expect(postSpy).toHaveBeenCalledTimes(1)
+      expect(postSpy).toHaveBeenCalledWith(
+        '/api/auth/token/refresh/',
+        { refresh: 'refresh-v1' },
+        { timeout: 15000 },
+      )
+      expect(localStorage.getItem('access_token')).toBe('access-v2')
+      expect(localStorage.getItem('refresh_token')).toBe('refresh-v2')
+      expect(attemptCount).toBe(4)
+    } finally {
+      postSpy.mockRestore()
+      realApi.defaults.adapter = originalAdapter
+    }
+  })
 })

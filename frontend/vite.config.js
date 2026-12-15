@@ -1,18 +1,25 @@
-import { defineConfig } from 'vite'
+import { defineConfig, loadEnv } from 'vite'
 import react from '@vitejs/plugin-react'
 
-if (process.env.VERCEL === '1' && !process.env.VITE_API_URL) {
-  throw new Error('Set VITE_API_URL to the deployed Django API base URL before deploying the frontend.')
-}
-
 if (process.env.VERCEL === '1') {
+  const rawApiUrl = (process.env.VITE_API_URL || '').trim()
+  if (!rawApiUrl) {
+    throw new Error('Set VITE_API_URL to the deployed Django API base URL before deploying the frontend.')
+  }
+  let parsedApiUrl
+  try {
+    parsedApiUrl = new URL(rawApiUrl)
+  } catch {
+    throw new Error('VITE_API_URL must be a valid HTTPS URL (for example, https://api.facultyadvance.example.edu/api/).')
+  }
+  if (parsedApiUrl.protocol !== 'https:' || parsedApiUrl.hostname === 'localhost' || parsedApiUrl.hostname === '127.0.0.1') {
+    throw new Error('Production Vercel builds require an HTTPS non-localhost VITE_API_URL.')
+  }
   const uploadLimit = Number(process.env.VITE_EVIDENCE_UPLOAD_MAX_MB)
   if (!Number.isInteger(uploadLimit) || uploadLimit < 1 || uploadLimit > 4) {
     throw new Error('Set VITE_EVIDENCE_UPLOAD_MAX_MB to an integer from 1 to 4 for Vercel deployments.')
   }
 }
-
-const devApiTarget = (process.env.VITE_DEV_API_PROXY || 'http://127.0.0.1:8000').trim().replace(/\/+$/, '')
 
 function createBackendProxyConfig(target) {
   const proxyConfig = {
@@ -36,11 +43,15 @@ function createBackendProxyConfig(target) {
   }
 }
 
-const devProxy = createBackendProxyConfig(devApiTarget)
+export default defineConfig(({ mode }) => {
+  const env = loadEnv(mode, process.cwd(), '')
+  const devApiTarget = (process.env.VITE_DEV_API_PROXY || env.VITE_DEV_API_PROXY || 'http://127.0.0.1:8000').trim().replace(/\/+$/, '')
+  const devProxy = createBackendProxyConfig(devApiTarget)
 
-export default defineConfig({
-  plugins: [react()],
-  server: { port: 5173, proxy: devProxy },
-  preview: { proxy: devProxy },
-  test: { environment: 'jsdom', setupFiles: './src/test-setup.js' },
+  return {
+    plugins: [react()],
+    server: { port: 5173, proxy: devProxy },
+    preview: { proxy: devProxy },
+    test: { environment: 'jsdom', setupFiles: './src/test-setup.js' },
+  }
 })

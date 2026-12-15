@@ -1,7 +1,7 @@
 from django.urls import include, path
 from rest_framework.routers import DefaultRouter
 from rest_framework_simplejwt.views import TokenRefreshView
-from .views import HealthCheckView, RegisterView, VerifyEmailView, ResendVerificationView, PasswordResetRequestView, PasswordResetConfirmView, SecureTokenObtainPairView, MeView, PrivacyExportView, ActivityViewSet, EvidenceUploadView, EvidenceDownloadView, EvidencePreviewView, EvidenceDetailView, PeriodViewSet, CriterionViewSet, AppraisalPolicyViewSet, SubmissionViewSet, ScoreView, AuditIntegrityView, DashboardView, NotificationViewSet, CrossrefSearchView, ImportCrossrefView, SubmissionPdfView, OrcidSearchView, OrcidProfileView, GoogleSSOStartView, GoogleSSOCallbackView, GoogleSSOCompleteView, UserViewSet
+from .views import HealthCheckView, RegisterView, VerifyEmailView, ResendVerificationView, PasswordResetRequestView, PasswordResetConfirmView, SecureTokenObtainPairView, LogoutView, MeView, PrivacyExportView, ActivityViewSet, EvidenceUploadView, EvidenceDownloadView, EvidencePreviewView, EvidenceDetailView, PeriodViewSet, CriterionViewSet, AppraisalPolicyViewSet, SubmissionViewSet, ScoreView, AuditIntegrityView, DashboardView, NotificationViewSet, CrossrefSearchView, ImportCrossrefView, SubmissionPdfView, OrcidSearchView, OrcidProfileView, GoogleSSOStartView, GoogleSSOCallbackView, GoogleSSOCompleteView, UserViewSet
 
 router = DefaultRouter()
 router.register("activities", ActivityViewSet, basename="activity")
@@ -16,6 +16,7 @@ urlpatterns = [
     path("auth/register/", RegisterView.as_view(), name="register"),
     path("auth/token/", SecureTokenObtainPairView.as_view(), name="token_obtain_pair"),
     path("auth/token/refresh/", TokenRefreshView.as_view(), name="token_refresh"),
+    path("auth/logout/", LogoutView.as_view(), name="logout"),
     path("auth/google/start/", GoogleSSOStartView.as_view(), name="google-sso-start"),
     path("auth/google/callback/", GoogleSSOCallbackView.as_view(), name="google-sso-callback"),
     path("auth/google/complete/", GoogleSSOCompleteView.as_view(), name="google-sso-complete"),

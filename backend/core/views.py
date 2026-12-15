@@ -2,11 +2,13 @@ import hashlib
 import logging
 import math
 import os
+import re
 import secrets
 import time
 import uuid
 from datetime import date, timedelta
 from io import BytesIO, StringIO
+from urllib.parse import quote
 from xml.sax.saxutils import escape
 from PIL import Image, UnidentifiedImageError
 import requests
@@ -16,7 +18,7 @@ import csv
 from django.core.cache import cache
 from django.core import signing
 from django.core.exceptions import ValidationError as DjangoValidationError
-from django.db.models import Q
+from django.db.models import Count, Q
 from django.http import HttpResponse
 from django.http import FileResponse
 from django.shortcuts import get_object_or_404
@@ -31,6 +33,8 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework.exceptions import Throttled
 from rest_framework.throttling import AnonRateThrottle, ScopedRateThrottle
+from rest_framework_simplejwt.exceptions import TokenError
+from rest_framework_simplejwt.tokens import RefreshToken
 from rest_framework_simplejwt.views import TokenObtainPairView
 from rest_framework.parsers import MultiPartParser, FormParser
 from rest_framework.viewsets import ModelViewSet
@@ -161,13 +165,20 @@ class GoogleSSOStartView(APIView):
             client_id=settings.GOOGLE_SSO_CLIENT_ID,
             client_secret=settings.GOOGLE_SSO_CLIENT_SECRET,
             server_metadata_url="https://accounts.google.com/.well-known/openid-configuration",
-            client_kwargs={"scope": "openid email profile"},
+            client_kwargs={"scope": "openid email profile", "timeout": 10},
         )
-        return google.authorize_redirect(
-            request,
-            settings.GOOGLE_SSO_REDIRECT_URI,
-            hd=settings.GOOGLE_SSO_WORKSPACE_DOMAIN,
-        )
+        try:
+            return google.authorize_redirect(
+                request,
+                settings.GOOGLE_SSO_REDIRECT_URI,
+                hd=settings.GOOGLE_SSO_WORKSPACE_DOMAIN,
+            )
+        except Exception:
+            logger.exception("Google Workspace OAuth redirect initialization failed.")
+            return Response(
+                {"detail": "Google Workspace sign-in is temporarily unavailable."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
 
 
 class GoogleSSOCallbackView(APIView):
@@ -187,7 +198,7 @@ class GoogleSSOCallbackView(APIView):
             client_id=settings.GOOGLE_SSO_CLIENT_ID,
             client_secret=settings.GOOGLE_SSO_CLIENT_SECRET,
             server_metadata_url="https://accounts.google.com/.well-known/openid-configuration",
-            client_kwargs={"scope": "openid email profile"},
+            client_kwargs={"scope": "openid email profile", "timeout": 10},
         )
         try:
             token = google.authorize_access_token(request)
@@ -590,6 +601,21 @@ class SecureTokenObtainPairView(TokenObtainPairView):
     throttle_scope = "auth"
     serializer_class = StrongTokenObtainPairSerializer
 
+
+class LogoutView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        refresh_token = (request.data.get("refresh") or "").strip() if isinstance(request.data, dict) else ""
+        if refresh_token:
+            try:
+                token = RefreshToken(refresh_token)
+                token.blacklist()
+            except (TokenError, AttributeError):
+                pass
+        record_audit_event(actor=request.user, event_type="user_logout", instance=request.user)
+        return Response({"detail": "Signed out."}, status=status.HTTP_200_OK)
+
 class MeView(APIView):
     def get(self, request):
         request.user.refresh_from_db()
@@ -685,7 +711,7 @@ class PrivacyExportView(APIView):
             event_type="personal_data_exported",
             instance=user,
         )
-        return Response({
+        response = Response({
             "exported_at": timezone.now().isoformat(),
             "profile": UserSerializer(user).data,
             "activities": ActivitySerializer(
@@ -698,6 +724,9 @@ class PrivacyExportView(APIView):
                 notifications, many=True, context={"request": request}
             ).data,
         })
+        response["Cache-Control"] = "private, no-store"
+        response["X-Content-Type-Options"] = "nosniff"
+        return response
 
 class ActivityViewSet(viewsets.ModelViewSet):
     serializer_class = ActivitySerializer
@@ -1080,7 +1109,10 @@ class EvidenceDetailView(APIView):
 
 class PeriodViewSet(ModelViewSet):
     serializer_class = PeriodSerializer
-    queryset = AppraisalPeriod.objects.all().order_by("-start_date", "-id")
+    queryset = AppraisalPeriod.objects.annotate(
+        submission_count=Count("submissions", distinct=True),
+        policy_count=Count("policies", distinct=True),
+    ).order_by("-start_date", "-id")
     http_method_names = ["get", "post", "patch", "put", "delete", "head", "options"]
 
     def get_permissions(self):
@@ -1267,7 +1299,9 @@ class CriterionViewSet(ModelViewSet):
 class AppraisalPolicyViewSet(ModelViewSet):
     serializer_class = AppraisalPolicySerializer
     permission_classes = [IsAdminRole]
-    queryset = AppraisalPolicy.objects.select_related("period", "approved_by", "parent_policy")
+    queryset = AppraisalPolicy.objects.select_related("period", "approved_by", "parent_policy").annotate(
+        submission_count=Count("submissions", distinct=True),
+    )
     http_method_names = ["get", "post", "patch", "delete", "head", "options"]
 
     def perform_create(self, serializer):
@@ -1559,6 +1593,8 @@ class SubmissionViewSet(viewsets.ReadOnlyModelViewSet):
         slug_dept = get_valid_filename((ctx["scope_department"] or "university").lower()) or "report"
         response = HttpResponse(out.getvalue(), content_type="text/csv; charset=utf-8")
         response["Content-Disposition"] = f'attachment; filename="appraisal-export-{slug_dept}.csv"'
+        response["Cache-Control"] = "private, no-store"
+        response["X-Content-Type-Options"] = "nosniff"
         return response
 
     @action(detail=False, methods=["get"], url_path="consolidated_pdf", permission_classes=[IsReviewerOrAdmin])
@@ -1693,6 +1729,8 @@ class SubmissionViewSet(viewsets.ReadOnlyModelViewSet):
         slug_dept = get_valid_filename((ctx["scope_department"] or "university").lower()) or "report"
         response = HttpResponse(pdf_bytes, content_type="application/pdf")
         response["Content-Disposition"] = f'attachment; filename="consolidated-appraisal-report-{slug_dept}.pdf"'
+        response["Cache-Control"] = "private, no-store"
+        response["X-Content-Type-Options"] = "nosniff"
         return response
     @action(detail=False, methods=["post"], url_path="submit")
     def submit_appraisal(self, request):
@@ -1966,16 +2004,22 @@ class OrcidSearchView(APIView):
                 })
             return Response({"results": results, "source": "ORCID"})
         except requests.RequestException as exc:
-            return Response({"detail": "ORCID search is temporarily unavailable.", "error": str(exc)}, status=502)
+            logger.warning("ORCID search request failed: %s", exc.__class__.__name__)
+            return Response({"detail": "ORCID search is temporarily unavailable."}, status=502)
 
 
 class OrcidProfileView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        orcid_id = request.query_params.get("orcid_id") or request.user.orcid_id
+        orcid_id = (request.query_params.get("orcid_id") or request.user.orcid_id or "").strip()
         if not orcid_id:
             return Response({"detail": "Add an ORCID ID to your profile before lookup."}, status=400)
+        if not re.fullmatch(r"\d{4}-\d{4}-\d{4}-\d{3}[\dX]", orcid_id):
+            return Response(
+                {"detail": "Enter a valid ORCID iD in the format 0000-0002-1825-0097."},
+                status=400,
+            )
         try:
             response = requests.get(
                 f"https://pub.orcid.org/v3.0/{orcid_id}/person",
@@ -1993,7 +2037,8 @@ class OrcidProfileView(APIView):
                 "source": "ORCID public API",
             })
         except requests.RequestException as exc:
-            return Response({"detail": "ORCID profile metadata is temporarily unavailable.", "error": str(exc)}, status=502)
+            logger.warning("ORCID profile request failed: %s", exc.__class__.__name__)
+            return Response({"detail": "ORCID profile metadata is temporarily unavailable."}, status=502)
 
 
 class CrossrefSearchView(APIView):
@@ -2012,7 +2057,8 @@ class CrossrefSearchView(APIView):
                 results.append({"title": (item.get("title") or [""])[0], "doi": item.get("DOI", ""), "authors": ", ".join(authors), "venue": (item.get("container-title") or [""])[0], "published": item.get("published-print") or item.get("published-online") or item.get("created", {}), "type": item.get("type", "")})
             return Response({"results": results, "source": "Crossref", "confirmation_required": True})
         except requests.RequestException as exc:
-            return Response({"detail": "Crossref could not be reached. Try again or add the publication manually.", "error": str(exc)}, status=502)
+            logger.warning("Crossref search request failed: %s", exc.__class__.__name__)
+            return Response({"detail": "Crossref could not be reached. Try again or add the publication manually."}, status=502)
 
 class ImportCrossrefView(APIView):
     def post(self, request):
@@ -2020,10 +2066,15 @@ class ImportCrossrefView(APIView):
         if not doi:
             return Response({"detail": "DOI is required."}, status=400)
         doi = doi.replace("https://doi.org/", "").replace("http://doi.org/", "").strip()
+        if not re.fullmatch(r"10\.\d{4,9}/[-._;()/:A-Za-z0-9]+", doi):
+            return Response(
+                {"detail": "Enter a valid DOI starting with 10. (for example, 10.1000/xyz123)."},
+                status=400,
+            )
         if Activity.objects.filter(faculty=request.user, doi__iexact=doi).exists():
             return Response({"detail": "This DOI is already present in your activities."}, status=409)
         try:
-            response = requests.get(f"https://api.crossref.org/works/{doi}", timeout=12, headers={"User-Agent": "FacultyAdvance/1.0 (academic appraisal demo)"})
+            response = requests.get(f"https://api.crossref.org/works/{quote(doi, safe='/')}", timeout=12, headers={"User-Agent": "FacultyAdvance/1.0 (academic appraisal demo)"})
             response.raise_for_status(); item = response.json()["message"]
             title = (item.get("title") or [""])[0]
             authors = [" ".join(x for x in [a.get("given"), a.get("family")] if x) for a in item.get("author", [])]
@@ -2039,7 +2090,8 @@ class ImportCrossrefView(APIView):
             activity = Activity.objects.create(faculty=request.user, category="PUBLICATION", title=title[:300], authors=", ".join(authors)[:500], journal_or_venue=(item.get("container-title") or [""])[0][:300], doi=item.get("DOI", doi), activity_date=activity_date, source="CROSSREF", description="Imported from Crossref. Please confirm details and upload supporting evidence.")
             return Response(ActivitySerializer(activity).data, status=201)
         except (requests.RequestException, KeyError, ValueError, IndexError) as exc:
-            return Response({"detail": "Could not import this DOI. Check it or add the publication manually.", "error": str(exc)}, status=400)
+            logger.warning("Crossref DOI import failed: %s", exc.__class__.__name__)
+            return Response({"detail": "Could not import this DOI. Check it or add the publication manually."}, status=400)
 
 class SubmissionPdfView(APIView):
     def get(self, request, submission_id):
@@ -2074,6 +2126,9 @@ class SubmissionPdfView(APIView):
                 story.append(Paragraph(f"{escape(review.get_decision_display())} — {escape(review.reviewer.get_full_name() or review.reviewer.username)}: {escape(review.comments or 'No comments')}", styles["BodyText"]))
         story.append(Spacer(1, 18)); story.append(Paragraph("This report is generated from the records stored in FacultyAdvance. Scores are indicative and must be interpreted under the institution's approved appraisal policy.", styles["Italic"]))
         doc.build(story); pdf = buffer.getvalue(); buffer.close()
+        slug = get_valid_filename(f.employee_code or f.username) or "report"
         response = HttpResponse(pdf, content_type="application/pdf")
-        response["Content-Disposition"] = f'attachment; filename="faculty-appraisal-{f.employee_code or f.username}.pdf"'
+        response["Content-Disposition"] = f'attachment; filename="faculty-appraisal-{slug}.pdf"'
+        response["Cache-Control"] = "private, no-store"
+        response["X-Content-Type-Options"] = "nosniff"
         return response

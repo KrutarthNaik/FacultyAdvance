@@ -438,9 +438,13 @@ class PeriodSerializer(serializers.ModelSerializer):
         return cache[obj.pk]
 
     def get_submission_count(self, obj):
+        if "submission_count" in obj.__dict__:
+            return obj.__dict__["submission_count"]
         return obj.submissions.count()
 
     def get_policy_count(self, obj):
+        if "policy_count" in obj.__dict__:
+            return obj.__dict__["policy_count"]
         return obj.policies.count()
 
     def get_effective_policy_id(self, obj):
@@ -663,6 +667,8 @@ class AppraisalPolicySerializer(serializers.ModelSerializer):
         return obj.approved_by.get_full_name() or obj.approved_by.username
 
     def get_submission_count(self, obj):
+        if "submission_count" in obj.__dict__:
+            return obj.__dict__["submission_count"]
         return obj.submissions.count()
 
     def get_lifecycle_status(self, obj):
