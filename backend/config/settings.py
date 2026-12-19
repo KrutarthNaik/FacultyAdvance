@@ -20,10 +20,28 @@ SECRET_KEY = validate_secret_key(
 ALLOWED_HOSTS = config("ALLOWED_HOSTS", default="", cast=Csv())
 if DEBUG and not ALLOWED_HOSTS:
     ALLOWED_HOSTS = ["127.0.0.1", "localhost"]
-if IS_VERCEL and os.environ.get("VERCEL_URL"):
-    vercel_host = os.environ["VERCEL_URL"].strip()
-    if vercel_host and vercel_host not in ALLOWED_HOSTS:
-        ALLOWED_HOSTS.append(vercel_host)
+
+
+def _clean_vercel_host(raw):
+    value = str(raw or "").strip()
+    if value.startswith("https://"):
+        value = value[len("https://"):]
+    elif value.startswith("http://"):
+        value = value[len("http://"):]
+    return value.rstrip("/")
+
+
+VERCEL_HOSTS = []
+if IS_VERCEL:
+    for _env_key in ("VERCEL_PROJECT_PRODUCTION_URL", "VERCEL_BRANCH_URL", "VERCEL_URL"):
+        _host = _clean_vercel_host(os.environ.get(_env_key, ""))
+        if _host and _host not in VERCEL_HOSTS:
+            VERCEL_HOSTS.append(_host)
+    for _host in VERCEL_HOSTS:
+        if _host not in ALLOWED_HOSTS:
+            ALLOWED_HOSTS.append(_host)
+VERCEL_ORIGINS = [f"https://{host}" for host in VERCEL_HOSTS]
+VERCEL_PRIMARY_ORIGIN = VERCEL_ORIGINS[0] if VERCEL_ORIGINS else ""
 
 INSTALLED_APPS = [
     "django.contrib.admin", "django.contrib.auth", "django.contrib.contenttypes",
@@ -106,7 +124,7 @@ else:
             "LOCATION": "facultyadvance-local",
         }
     }
-TRUST_PROXY_SSL_HEADER = config("TRUST_PROXY_SSL_HEADER", default=False, cast=bool)
+TRUST_PROXY_SSL_HEADER = config("TRUST_PROXY_SSL_HEADER", default=IS_VERCEL, cast=bool)
 if IS_VERCEL:
     validate_vercel_runtime(
         debug=DEBUG,
@@ -158,7 +176,7 @@ DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
 CORS_ALLOWED_ORIGINS = config(
     "FRONTEND_ORIGINS",
-    default=config("FRONTEND_ORIGIN", default="http://localhost:5173"),
+    default=config("FRONTEND_ORIGIN", default=""),
     cast=Csv(),
 )
 if DEBUG:
@@ -169,6 +187,8 @@ if DEBUG:
     CORS_ALLOWED_ORIGINS = list(dict.fromkeys(
         [*CORS_ALLOWED_ORIGINS, *local_frontend_origins]
     ))
+if IS_VERCEL and VERCEL_ORIGINS:
+    CORS_ALLOWED_ORIGINS = list(dict.fromkeys([*CORS_ALLOWED_ORIGINS, *VERCEL_ORIGINS]))
 globals().update(build_deployment_security(
     debug=DEBUG,
     allowed_hosts=ALLOWED_HOSTS,
@@ -180,6 +200,11 @@ CSRF_TRUSTED_ORIGINS = config(
     default="",
     cast=Csv(),
 )
+if IS_VERCEL and VERCEL_ORIGINS:
+    CSRF_TRUSTED_ORIGINS = list(dict.fromkeys([
+        *CSRF_TRUSTED_ORIGINS,
+        *VERCEL_ORIGINS,
+    ]))
 if not DEBUG and not CSRF_TRUSTED_ORIGINS:
     raise ImproperlyConfigured(
         "Set CSRF_TRUSTED_ORIGINS to the trusted HTTPS application origins in production."
@@ -192,11 +217,12 @@ if not DEBUG and any(not origin.startswith("https://") for origin in CSRF_TRUSTE
 PUBLIC_REGISTRATION_ENABLED = config(
     "PUBLIC_REGISTRATION_ENABLED", default=DEBUG, cast=bool
 )
+_default_frontend_origin = VERCEL_PRIMARY_ORIGIN if (IS_VERCEL and VERCEL_PRIMARY_ORIGIN) else "http://localhost:5173"
 PASSWORD_RESET_FRONTEND_URL = config(
-    "PASSWORD_RESET_FRONTEND_URL", default="http://localhost:5173/reset-password"
+    "PASSWORD_RESET_FRONTEND_URL", default=f"{_default_frontend_origin}/reset-password"
 )
 EMAIL_VERIFICATION_FRONTEND_URL = config(
-    "EMAIL_VERIFICATION_FRONTEND_URL", default="http://localhost:5173/verify-email"
+    "EMAIL_VERIFICATION_FRONTEND_URL", default=f"{_default_frontend_origin}/verify-email"
 )
 if not DEBUG and (
     not PASSWORD_RESET_FRONTEND_URL.startswith("https://")
@@ -209,9 +235,21 @@ if ACCOUNT_TOKEN_MAX_AGE < 60:
 GOOGLE_SSO_CLIENT_ID = config("GOOGLE_SSO_CLIENT_ID", default="").strip()
 GOOGLE_SSO_CLIENT_SECRET = config("GOOGLE_SSO_CLIENT_SECRET", default="").strip()
 GOOGLE_SSO_WORKSPACE_DOMAIN = config("GOOGLE_SSO_WORKSPACE_DOMAIN", default="").strip().lower()
-GOOGLE_SSO_REDIRECT_URI = config("GOOGLE_SSO_REDIRECT_URI", default="").strip()
+GOOGLE_SSO_REDIRECT_URI = config(
+    "GOOGLE_SSO_REDIRECT_URI",
+    default=(
+        f"{VERCEL_PRIMARY_ORIGIN}/api/auth/google/callback/"
+        if (IS_VERCEL and VERCEL_PRIMARY_ORIGIN)
+        else ""
+    ),
+).strip()
 GOOGLE_SSO_FRONTEND_CALLBACK = config(
-    "GOOGLE_SSO_FRONTEND_CALLBACK", default="http://localhost:5173/sso/callback"
+    "GOOGLE_SSO_FRONTEND_CALLBACK",
+    default=(
+        f"{VERCEL_PRIMARY_ORIGIN}/sso/callback"
+        if (IS_VERCEL and VERCEL_PRIMARY_ORIGIN)
+        else "http://localhost:5173/sso/callback"
+    ),
 ).strip()
 if GOOGLE_SSO_WORKSPACE_DOMAIN and not re.fullmatch(
     r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}",

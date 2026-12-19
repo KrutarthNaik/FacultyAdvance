@@ -279,6 +279,35 @@ class DeploymentSecurityTests(SimpleTestCase):
             validator.validate("abcdefghijkl")
         validator.validate("GoodPassword123!")
 
+    def test_root_vercel_json_configures_frontend_and_backend_services(self):
+        import json
+        from pathlib import Path
+
+        repo_root = Path(__file__).resolve().parents[2]
+        config_path = repo_root / "vercel.json"
+        self.assertTrue(config_path.is_file(), "Root vercel.json is required for Vercel Services.")
+        data = json.loads(config_path.read_text(encoding="utf-8"))
+        self.assertIn("services", data)
+        self.assertNotIn("experimentalServices", data)
+        self.assertNotIn("builds", data)
+        self.assertEqual(data["services"]["frontend"]["root"], "frontend")
+        self.assertEqual(data["services"]["backend"]["root"], "backend")
+        fe_rewrites = data["services"]["frontend"].get("rewrites", [])
+        self.assertTrue(
+            any(r.get("source") == "/(.*)" and r.get("destination") == "/index.html" for r in fe_rewrites)
+        )
+        top_rewrites = data.get("rewrites", [])
+        sources = [r.get("source") for r in top_rewrites]
+        self.assertIn("/api/(.*)", sources)
+        self.assertIn("/django-admin/(.*)", sources)
+        self.assertIn("/static/(.*)", sources)
+        self.assertEqual(sources[-1], "/(.*)")
+        self.assertLess(sources.index("/api/(.*)"), sources.index("/(.*)"))
+        self.assertLess(sources.index("/django-admin/(.*)"), sources.index("/(.*)"))
+        self.assertLess(sources.index("/static/(.*)"), sources.index("/(.*)"))
+        self.assertEqual(top_rewrites[sources.index("/api/(.*)")]["destination"], {"service": "backend"})
+        self.assertEqual(top_rewrites[-1]["destination"], {"service": "frontend"})
+
     def test_production_accepts_an_explicit_secret(self):
         explicit_secret = "a" * 50
         self.assertEqual(

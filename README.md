@@ -204,14 +204,12 @@ included demo accounts are strictly for local demonstration.
 
 ### Vercel deployment
 
-Deploy the application as two Vercel projects from this same GitHub repository:
+Deploy the application using **Vercel Services (Beta, recommended)** with the repository root [vercel.json](vercel.json), which ships both the Vite frontend (`frontend/`) and Django backend (`backend/`) in a single Vercel project (compatible with Hobby and Pro plans):
 
-1. Create a Vite project with **Root Directory** set to `frontend`.
-2. Create a Django project with **Root Directory** set to `backend`.
-3. Configure `VITE_API_URL=https://<backend-domain>/api/` and
-   `VITE_EVIDENCE_UPLOAD_MAX_MB=4` on the frontend project.
-4. Configure the backend with production PostgreSQL, TLS Redis, private S3-compatible
-   storage, SMTP/email delivery, HTTPS origins, and a 50-character random secret.
+1. Import the repository into Vercel with **Root Directory** left at the repo root (`.`).
+2. Vercel reads `vercel.json` to route `/api/*`, `/django-admin/*`, and `/static/*` to the Django service and all other routes to the Vite SPA (with `/index.html` fallback).
+3. Configure the required backend environment variables (`SECRET_KEY`, `DATABASE_URL` with `sslmode=verify-full`, `REDIS_URL` with `rediss://`, `USE_S3_STORAGE=True`, `AWS_*`, `EMAIL_*`, `DEBUG=False`). Same-origin URL settings (`ALLOWED_HOSTS`, `FRONTEND_ORIGINS`, `CSRF_TRUSTED_ORIGINS`, `TRUST_PROXY_SSL_HEADER`, reset/verify URLs, and optional Google SSO callbacks) auto-derive from Vercel's HTTPS deployment hostnames unless overridden for a custom domain.
+4. For optional **separate two-project deployment**, set `VITE_API_URL=https://<backend-domain>/api/` and `VITE_EVIDENCE_UPLOAD_MAX_MB=4` on the frontend project.
 
 Do not set `VERCEL`, secrets, or database credentials in source files. Vercel
 provides `VERCEL` automatically, and the project must receive backend secrets

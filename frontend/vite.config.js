@@ -3,21 +3,25 @@ import react from '@vitejs/plugin-react'
 
 if (process.env.VERCEL === '1') {
   const rawApiUrl = (process.env.VITE_API_URL || '').trim()
-  if (!rawApiUrl) {
-    throw new Error('Set VITE_API_URL to the deployed Django API base URL before deploying the frontend.')
+  if (rawApiUrl && !rawApiUrl.startsWith('/')) {
+    let parsedApiUrl
+    try {
+      parsedApiUrl = new URL(rawApiUrl)
+    } catch {
+      throw new Error('VITE_API_URL must be a relative path (e.g. /api/) or a valid HTTPS URL.')
+    }
+    if (parsedApiUrl.protocol !== 'https:' || parsedApiUrl.hostname === 'localhost' || parsedApiUrl.hostname === '127.0.0.1') {
+      throw new Error('Production Vercel builds require a relative /api/ path or an HTTPS non-localhost VITE_API_URL.')
+    }
   }
-  let parsedApiUrl
-  try {
-    parsedApiUrl = new URL(rawApiUrl)
-  } catch {
-    throw new Error('VITE_API_URL must be a valid HTTPS URL (for example, https://api.facultyadvance.example.edu/api/).')
-  }
-  if (parsedApiUrl.protocol !== 'https:' || parsedApiUrl.hostname === 'localhost' || parsedApiUrl.hostname === '127.0.0.1') {
-    throw new Error('Production Vercel builds require an HTTPS non-localhost VITE_API_URL.')
-  }
-  const uploadLimit = Number(process.env.VITE_EVIDENCE_UPLOAD_MAX_MB)
-  if (!Number.isInteger(uploadLimit) || uploadLimit < 1 || uploadLimit > 4) {
-    throw new Error('Set VITE_EVIDENCE_UPLOAD_MAX_MB to an integer from 1 to 4 for Vercel deployments.')
+  const rawUploadLimit = (process.env.VITE_EVIDENCE_UPLOAD_MAX_MB || '').trim()
+  if (!rawUploadLimit) {
+    process.env.VITE_EVIDENCE_UPLOAD_MAX_MB = '4'
+  } else {
+    const uploadLimit = Number(rawUploadLimit)
+    if (!Number.isInteger(uploadLimit) || uploadLimit < 1 || uploadLimit > 4) {
+      throw new Error('Set VITE_EVIDENCE_UPLOAD_MAX_MB to an integer from 1 to 4 for Vercel deployments.')
+    }
   }
 }
 
