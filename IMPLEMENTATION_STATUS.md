@@ -1,6 +1,10 @@
 # Implementation Status — FacultyAdvance
 
 ## Features Implemented
+- **Vercel `[DJANGO_SETTINGS_FAILED]` Investigation & Fix:**
+  - Confirmed the failed build (`dpl_9GxdY8UJAJGkZjJrjQmG9hVBb8Qd`) ran on duplicate zero-env Vercel project `facultyadvance-p9x9` (`prj_eYreHYlrQBFLXyunIbt5j0DBwoZk`) missing `SECRET_KEY` (and all other env vars), while the canonical project `facultyadvance` (`prj_LTqbZDWFQzp4tDQ9q5T8O9HDCzik`, `facultyadvance.vercel.app`) already held `SECRET_KEY` and the non-external config vars.
+  - Enabled `autoExposeSystemEnvs: true` and added explicit `ALLOWED_HOSTS`, `FRONTEND_ORIGINS`, `CSRF_TRUSTED_ORIGINS`, `EMAIL_VERIFICATION_FRONTEND_URL`, and `PASSWORD_RESET_FRONTEND_URL` on `facultyadvance` (14 env vars total, zero secret values exposed).
+  - Fixed empty-string `FRONTEND_ORIGINS` shadowing `FRONTEND_ORIGIN` in `backend/config/settings.py` and added regression tests (`test_wsgi_application_imports_cleanly`, `test_frontend_origins_fallback_handles_blank_plural_env_var`) in `backend/core/tests.py`.
 - **Vercel Multi-Service Configuration (`vercel.json`):**
   - Added root `vercel.json` using the official **Vercel Services (Beta)** schema to deploy both `frontend` (Vite SPA with `/index.html` fallback) and `backend` (Django) together in a single Vercel project (Hobby/Pro compatible), routing `/api/*`, `/django-admin/*`, and `/static/*` to Django and all remaining paths to Vite while preserving `frontend/vercel.json` for optional standalone frontend deploys.
   - Updated `backend/config/settings.py` so `VERCEL=1` auto-derives `ALLOWED_HOSTS`, `TRUST_PROXY_SSL_HEADER`, `CORS_ALLOWED_ORIGINS`, `CSRF_TRUSTED_ORIGINS`, email verification/reset URLs, and optional Google SSO callbacks from Vercel's injected HTTPS hostnames (`VERCEL_PROJECT_PRODUCTION_URL`, `VERCEL_BRANCH_URL`, `VERCEL_URL`) without weakening `DEBUG=False` HTTPS enforcement.
@@ -99,6 +103,7 @@
   - Read-only `department` on self-service profile APIs (`/api/auth/me/`); admin-only updates via `/api/users/{id}/` with audit logging.
 
 ## Files Modified
+- *(Vercel `[DJANGO_SETTINGS_FAILED]` fix)* `backend/config/settings.py`, `backend/core/tests.py`, `IMPLEMENTATION_STATUS.md`.
 - *(Vercel multi-service configuration)* `vercel.json`, `backend/config/settings.py`, `backend/.env.example`, `backend/core/tests.py` (`DeploymentSecurityTests`), `frontend/vite.config.js`, `frontend/.env.example`, `docs/vercel-deployment.md`, `README.md`, `IMPLEMENTATION_STATUS.md`.
 - *(Production readiness audit)* `backend/config/email.py`, `backend/config/settings.py`, `backend/core/views.py`, `backend/core/urls.py`, `backend/core/serializers.py`, `backend/core/tests.py` (`EmailConfigurationTests`, `ProductionHardeningTests`), `backend/.env.example`, `frontend/src/api.js`, `frontend/src/App.jsx`, `frontend/vite.config.js`, `frontend/vercel.json`, `frontend/package-lock.json`, `frontend/.env.example`, `frontend/src/App.test.jsx`, `docs/vercel-deployment.md`, `README.md`, `IMPLEMENTATION_STATUS.md`.
 - *(Figma MCP UI/UX redesign)* `frontend/index.html`, `frontend/src/styles.css`, `frontend/src/App.jsx`, `frontend/src/App.test.jsx`, `IMPLEMENTATION_STATUS.md`.

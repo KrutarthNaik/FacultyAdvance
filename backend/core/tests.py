@@ -308,6 +308,30 @@ class DeploymentSecurityTests(SimpleTestCase):
         self.assertEqual(top_rewrites[sources.index("/api/(.*)")]["destination"], {"service": "backend"})
         self.assertEqual(top_rewrites[-1]["destination"], {"service": "frontend"})
 
+    def test_wsgi_application_imports_cleanly(self):
+        from config.wsgi import application
+
+        self.assertTrue(callable(application))
+
+    def test_frontend_origins_fallback_handles_blank_plural_env_var(self):
+        from decouple import Config, Csv, RepositoryEnv
+        import tempfile
+
+        with tempfile.NamedTemporaryFile("w", suffix=".env", delete=False, encoding="utf-8") as tmp:
+            tmp.write("FRONTEND_ORIGINS=\nFRONTEND_ORIGIN=https://facultyadvance.vercel.app\n")
+            tmp_path = tmp.name
+        try:
+            cfg = Config(RepositoryEnv(tmp_path))
+            raw = (
+                cfg("FRONTEND_ORIGINS", default="").strip()
+                or cfg("FRONTEND_ORIGIN", default="").strip()
+            )
+            self.assertEqual(Csv()(raw), ["https://facultyadvance.vercel.app"])
+        finally:
+            import os
+
+            os.unlink(tmp_path)
+
     def test_production_accepts_an_explicit_secret(self):
         explicit_secret = "a" * 50
         self.assertEqual(

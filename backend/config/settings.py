@@ -174,11 +174,11 @@ MEDIA_URL = "/media/"
 MEDIA_ROOT = BASE_DIR / "media"
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
-CORS_ALLOWED_ORIGINS = config(
-    "FRONTEND_ORIGINS",
-    default=config("FRONTEND_ORIGIN", default=""),
-    cast=Csv(),
+_raw_frontend_origins = (
+    config("FRONTEND_ORIGINS", default="").strip()
+    or config("FRONTEND_ORIGIN", default="").strip()
 )
+CORS_ALLOWED_ORIGINS = Csv()(_raw_frontend_origins)
 if DEBUG:
     local_frontend_origins = [
         "http://localhost:5173",
